@@ -1,0 +1,155 @@
+diff --git a/crates/vp-config/src/ir.rs b/crates/vp-config/src/ir.rs
+index 06677db..849174f 100644
+--- a/crates/vp-config/src/ir.rs
++++ b/crates/vp-config/src/ir.rs
+@@ -318,6 +318,7 @@ impl From<VpIr> for Config {
+                 filter: g.filter,
+                 exclude_filter: g.exclude_filter,
+                 fallback: g.fallback,
++                default: g.default,
+                 disable_udp: Some(g.disable_udp),
+             })
+             .collect();
+@@ -1092,6 +1093,7 @@ fn lower_group_cfg(g: GroupCfg) -> GroupSpec {
+         filter: g.filter,
+         exclude_filter: g.exclude_filter,
+         fallback: g.fallback,
++        default: g.default,
+         disable_udp: g.disable_udp.unwrap_or(false),
+     }
+ }
+diff --git a/crates/vp-config/src/model.rs b/crates/vp-config/src/model.rs
+index ccdfca3..7d90ac7 100644
+--- a/crates/vp-config/src/model.rs
++++ b/crates/vp-config/src/model.rs
+@@ -1830,6 +1842,12 @@ pub struct GroupCfg {
+     /// 策略组全不可用或空节点时的兜底出站/节点
+     #[serde(default)]
+     pub fallback: Option<String>,
++    /// 启动时预选成员（select / url-test / fallback）。
++    ///
++    /// 客户端把用户上次选中的节点写进运行配置，内核启动即生效，
++    /// 不必等启动完成后再经控制器选一次节点。
++    #[serde(default)]
++    pub default: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+diff --git a/crates/vp-dsl/src/lowering.rs b/crates/vp-dsl/src/lowering.rs
+index 184639d..1402a5d 100644
+--- a/crates/vp-dsl/src/lowering.rs
++++ b/crates/vp-dsl/src/lowering.rs
+@@ -1354,6 +1354,10 @@ fn lower_group(
+         .get("fallback")
+         .and_then(|v| v.as_str())
+         .map(ToString::to_string);
++    let default = map
++        .get("default")
++        .and_then(|v| v.as_str())
++        .map(ToString::to_string);
+ 
+     Ok(GroupSpec {
+         name,
+@@ -1368,6 +1372,7 @@ fn lower_group(
+         filter,
+         exclude_filter,
+         fallback,
++        default,
+         disable_udp: false,
+     })
+ }
+diff --git a/crates/vp-dsl/src/serializer.rs b/crates/vp-dsl/src/serializer.rs
+index 067a9d1..e5afcd6 100644
+--- a/crates/vp-dsl/src/serializer.rs
++++ b/crates/vp-dsl/src/serializer.rs
+@@ -1104,6 +1104,10 @@ fn serialize_group(g: &GroupSpec, out: &mut String) {
+         out.push_str(&format!("    fallback: \"{}\"\n", escape_str(fb)));
+     }
+ 
++    if let Some(d) = &g.default {
++        out.push_str(&format!("    default: \"{}\"\n", escape_str(d)));
++    }
++
+     out.push_str("}\n\n");
+ }
+ 
+diff --git a/crates/vp-ir/src/group.rs b/crates/vp-ir/src/group.rs
+index 27ad9ff..e8facab 100644
+--- a/crates/vp-ir/src/group.rs
++++ b/crates/vp-ir/src/group.rs
+@@ -30,6 +30,8 @@ pub struct GroupSpec {
+     pub filter: Option<String>,
+     pub exclude_filter: Option<String>,
+     pub fallback: Option<String>,
++    /// 启动预选成员
++    pub default: Option<String>,
+     pub disable_udp: bool,
+ }
+ 
+@@ -48,6 +50,7 @@ impl GroupSpec {
+             filter: None,
+             exclude_filter: None,
+             fallback: None,
++            default: None,
+             disable_udp: false,
+         }
+     }
+diff --git a/crates/vp-router/src/group.rs b/crates/vp-router/src/group.rs
+index c7f1a48..71693fb 100644
+--- a/crates/vp-router/src/group.rs
++++ b/crates/vp-router/src/group.rs
+@@ -52,6 +52,8 @@ pub struct GroupSpec {
+     pub filter: Option<String>,
+     pub exclude_filter: Option<String>,
+     pub fallback: Option<String>,
++    /// 启动预选成员（配置里的 `default`）
++    pub default: Option<String>,
+ }
+ 
+ impl GroupSpec {
+@@ -68,6 +70,7 @@ impl GroupSpec {
+             filter: None,
+             exclude_filter: None,
+             fallback: None,
++            default: None,
+         }
+     }
+ }
+@@ -96,6 +99,7 @@ pub fn group_spec(g: &vp_config::GroupCfg) -> GroupSpec {
+         filter: g.filter.clone(),
+         exclude_filter: g.exclude_filter.clone(),
+         fallback: g.fallback.clone(),
++        default: g.default.clone(),
+     }
+ }
+ 
+@@ -127,14 +131,19 @@ impl Group {
+     ) -> Arc<Self> {
+         let member_names: Vec<Arc<str>> = members.iter().map(|m| m.name().into()).collect();
+         let n = members.len();
++        let initial = spec
++            .default
++            .as_deref()
++            .and_then(|name| member_names.iter().position(|n| &**n == name))
++            .unwrap_or(0);
+         Arc::new(Group {
+             name: spec.name.into(),
+             ty: spec.ty,
+             members,
+             member_names,
+-            select_now: AtomicUsize::new(0),
++            select_now: AtomicUsize::new(initial),
+             rr_counter: AtomicU32::new(0),
+-            selected: AtomicUsize::new(0),
++            selected: AtomicUsize::new(initial),
+             alive: Mutex::new(vec![false; n]),
+             delay_ms: Mutex::new(vec![None; n]),
+             test_url: spec
+@@ -1355,6 +1364,7 @@ mod tests {
+             filter: None,
+             exclude_filter: None,
+             fallback: Some("fb_node".into()),
++            default: None,
+         };
+         let g = Group::new(spec, vec![], Some(fb_outbound));
+         assert_eq!(g.selected_name().as_ref(), "fb_node");

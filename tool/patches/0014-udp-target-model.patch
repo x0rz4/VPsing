@@ -1,0 +1,733 @@
+diff --git a/crates/vp-core/src/lib.rs b/crates/vp-core/src/lib.rs
+index 0c7760b..d1be139 100644
+--- a/crates/vp-core/src/lib.rs
++++ b/crates/vp-core/src/lib.rs
+@@ -30,8 +30,9 @@ pub use router::{
+ };
+ pub use session::{Network, Session};
+ pub use sniff::{
+-    PeekedStream, parse_http_host, parse_tls_sni, sniff_cache_get, sniff_cache_put, sniff_stream,
++    PeekedStream, SniffProto, parse_http_host, parse_tls_sni, sniff_cache_clear, sniff_cache_get,
++    sniff_cache_put, sniff_stream, sniff_tcp_stream_cached,
+ };
+-pub use stream::{PacketConn, PacketSend, ProxyStream, UdpPacket};
++pub use stream::{PacketConn, PacketSend, ProxyStream, UdpPacket, effective_udp_dst};
+ pub use tunnel::{RelayHook, relay};
+ pub use user::{UserAccount, UserManager, UserSnapshot};
+diff --git a/crates/vp-core/src/stream.rs b/crates/vp-core/src/stream.rs
+index a76ecc9..395ea94 100644
+--- a/crates/vp-core/src/stream.rs
++++ b/crates/vp-core/src/stream.rs
+@@ -84,6 +84,27 @@ pub struct UdpPacket {
+     pub data: Bytes,
+ }
+ 
++/// 数据报的实际转发目标（`PacketConn::send` 用）。
++///
++/// 优先级：
++/// 1. 会话目标本身是域名（TUN Fake-IP 反查、嗅探还原、SOCKS5 域名请求）——
++///    直接交域名给远端解析，绝不把 198.18.x.x 这类只在本机有意义的地址发出去；
++/// 2. 数据报自带的是占位地址（0.0.0.0 / 回环）且会话目标是具体 IP —— 用会话目标；
++/// 3. 其余情况（多点目标协议、packetaddr 全锥形）沿用数据报自己的目标 IP。
++pub fn effective_udp_dst(target: &vp_common::DstAddr, pkt: &UdpPacket) -> vp_common::DstAddr {
++    use vp_common::{DstAddr, Host};
++    match &target.host {
++        Host::Domain(_) => target.clone(),
++        Host::Ip(t) => {
++            if pkt.dst.ip().is_unspecified() || (pkt.dst.ip().is_loopback() && !t.is_loopback()) {
++                target.clone()
++            } else {
++                DstAddr::ip(pkt.dst.ip(), pkt.dst.port())
++            }
++        }
++    }
++}
++
+ /// UDP 型会话连接
+ #[async_trait::async_trait]
+ pub trait PacketConn: Send {
+diff --git a/crates/vp-protocol/src/basic_out.rs b/crates/vp-protocol/src/basic_out.rs
+index ae3c15e..7433299 100644
+--- a/crates/vp-protocol/src/basic_out.rs
++++ b/crates/vp-protocol/src/basic_out.rs
+@@ -165,12 +165,13 @@ impl Outbound for Socks5Outbound {
+         self.udp
+     }
+ 
+-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
++    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
+         let conn = crate::udp_out::socks5_udp_connect(
+             &self.server,
+             self.port,
+             &self.username,
+             &self.password,
++            dst.clone(),
+         )
+         .await?;
+         Ok(Box::new(conn))
+diff --git a/crates/vp-protocol/src/hysteria.rs b/crates/vp-protocol/src/hysteria.rs
+index 331490b..7e98728 100644
+--- a/crates/vp-protocol/src/hysteria.rs
++++ b/crates/vp-protocol/src/hysteria.rs
+@@ -406,7 +406,7 @@ impl Outbound for Hysteria1Outbound {
+         true
+     }
+ 
+-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
++    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
+         let sess = self.get_or_connect_session().await?;
+         let (mut send, mut recv) = sess
+             .conn
+@@ -439,6 +439,7 @@ impl Outbound for Hysteria1Outbound {
+             rx,
+             session_id,
+             msg_id: AtomicU16::new(1),
++            target: dst.clone(),
+         }))
+     }
+ 
+@@ -457,6 +458,8 @@ struct Hy1UdpConn {
+     rx: mpsc::Receiver<UdpPacket>,
+     session_id: u32,
+     msg_id: AtomicU16,
++    /// 会话目标：域名目标时整条 UDP 关联都发往它，不能改用数据报里的 Fake-IP
++    target: DstAddr,
+ }
+ 
+ impl Drop for Hy1UdpConn {
+@@ -473,12 +476,15 @@ impl Drop for Hy1UdpConn {
+ impl PacketConn for Hy1UdpConn {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         let msg_id = self.msg_id.fetch_add(1, Ordering::Relaxed).max(1);
+-        let host = pkt.dst.ip().to_string();
++        // 目标地址统一由会话目标裁决：Fake-IP 场景下数据报里的 198.18.x.x 只在
++        // 本机有意义，原样发出去远端必然黑洞。域名直接交给服务端解析。
++        let dst = vp_core::effective_udp_dst(&self.target, pkt);
++        let host = dst.host.to_string();
+         let mut msg = Vec::with_capacity(pkt.data.len() + host.len() + 16);
+         msg.extend_from_slice(&self.session_id.to_be_bytes());
+         msg.extend_from_slice(&(host.len() as u16).to_be_bytes());
+         msg.extend_from_slice(host.as_bytes());
+-        msg.extend_from_slice(&pkt.dst.port().to_be_bytes());
++        msg.extend_from_slice(&dst.port.to_be_bytes());
+         msg.extend_from_slice(&msg_id.to_be_bytes());
+         msg.push(0); // FragID
+         msg.push(1); // FragCount
+diff --git a/crates/vp-protocol/src/hysteria2.rs b/crates/vp-protocol/src/hysteria2.rs
+index eefe5bf..de9b424 100644
+--- a/crates/vp-protocol/src/hysteria2.rs
++++ b/crates/vp-protocol/src/hysteria2.rs
+@@ -990,13 +990,9 @@ impl Drop for Hy2UdpConn {
+ impl PacketConn for Hy2UdpConn {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         let pkt_id = self.pkt_id.fetch_add(1, Ordering::Relaxed);
+-        let addr = if pkt.dst.ip().is_loopback()
+-            || matches!(self.target.host, vp_common::Host::Domain(_))
+-        {
+-            self.target.to_string()
+-        } else {
+-            pkt.dst.to_string() // IPv6 带方括号，对端按 host:port 拆分
+-        };
++        // 统一目标模型：会话目标是域名时下发域名，避免把 Fake-IP 发往远端；
++        // IPv6 带方括号，对端按 host:port 拆分。
++        let addr = crate::udp_target::effective_udp_dst(&self.target, pkt).to_string();
+         let max = self
+             .conn
+             .max_datagram_size()
+diff --git a/crates/vp-protocol/src/ip_stack.rs b/crates/vp-protocol/src/ip_stack.rs
+index fa08080..9404a3c 100644
+--- a/crates/vp-protocol/src/ip_stack.rs
++++ b/crates/vp-protocol/src/ip_stack.rs
+@@ -501,6 +501,8 @@ pub struct IpStackPacketConn {
+     up_rx: mpsc::Receiver<UpMsg>,
+     down_tx: mpsc::Sender<DownMsg>,
+     local: SocketAddr,
++    /// 会话目标是域名时解析出的固定 IP（隧道内栈只能走 IP，不能塞 Fake-IP）
++    fixed_dst: Option<SocketAddr>,
+ }
+ 
+ impl IpStackPacketConn {
+@@ -513,8 +515,15 @@ impl IpStackPacketConn {
+             up_rx,
+             down_tx,
+             local,
++            fixed_dst: None,
+         }
+     }
++
++    /// 指定本条 UDP 会话的唯一目标（域名目标已解析成 IP）
++    pub fn with_fixed_dst(mut self, fixed: Option<SocketAddr>) -> Self {
++        self.fixed_dst = fixed;
++        self
++    }
+ }
+ 
+ #[async_trait::async_trait]
+@@ -522,7 +531,7 @@ impl PacketConn for IpStackPacketConn {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         self.down_tx
+             .send(DownMsg::Udp {
+-                dst: pkt.dst,
++                dst: crate::udp_target::ip_only_dst(self.fixed_dst, pkt),
+                 data: pkt.data.to_vec(),
+             })
+             .await
+diff --git a/crates/vp-protocol/src/juicity.rs b/crates/vp-protocol/src/juicity.rs
+index f64c9b4..cb0ac04 100644
+--- a/crates/vp-protocol/src/juicity.rs
++++ b/crates/vp-protocol/src/juicity.rs
+@@ -509,11 +509,9 @@ impl PacketConn for JuicityPacketConn {
+                 pkt.data.len()
+             )));
+         }
+-        // juicity 服务端按每包的地址头路由，直接下发包目标
+-        let dst = DstAddr {
+-            host: Host::Ip(pkt.dst.ip()),
+-            port: pkt.dst.port(),
+-        };
++        // juicity 服务端按每包的地址头路由；会话目标是域名时下发域名，
++        // 否则 Fake-IP 会被当成真实目标发到远端。
++        let dst = vp_core::effective_udp_dst(&self.target, pkt);
+         self.write_pkt(&dst, &pkt.data).await
+     }
+ 
+diff --git a/crates/vp-protocol/src/lib.rs b/crates/vp-protocol/src/lib.rs
+index 487c975..91d4c8e 100644
+--- a/crates/vp-protocol/src/lib.rs
++++ b/crates/vp-protocol/src/lib.rs
+@@ -35,6 +35,7 @@ pub mod tproxy;
+ pub mod trojan;
+ pub mod tuic;
+ pub mod udp_out;
++pub mod udp_target;
+ pub mod uot;
+ #[cfg(feature = "vless")]
+ pub mod vless;
+diff --git a/crates/vp-protocol/src/masque.rs b/crates/vp-protocol/src/masque.rs
+index ba9ac74..32bacce 100644
+--- a/crates/vp-protocol/src/masque.rs
++++ b/crates/vp-protocol/src/masque.rs
+@@ -181,7 +181,9 @@ impl Outbound for MasqueOutbound {
+         Ok(Box::new(IpStackTcpStream::new(up_rx, down_tx)))
+     }
+ 
+-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
++    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
++        // 隧道内栈只能走 IP：域名目标在这里解析一次，绝不把 Fake-IP 塞进隧道
++        let fixed = crate::udp_target::ip_only_session_target(dst).await?;
+         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<
+             Result<(
+                 tokio::sync::mpsc::Receiver<crate::ip_stack::UpMsg>,
+@@ -197,7 +199,9 @@ impl Outbound for MasqueOutbound {
+             .await
+             .map_err(|_| Error::Proto("masque 隧道任务已退出"))??;
+         let local_addr = SocketAddr::new(IpAddr::V4(self.core.local_v4), 0);
+-        Ok(Box::new(IpStackPacketConn::new(up_rx, down_tx, local_addr)))
++        Ok(Box::new(
++            IpStackPacketConn::new(up_rx, down_tx, local_addr).with_fixed_dst(fixed),
++        ))
+     }
+ }
+ 
+diff --git a/crates/vp-protocol/src/openvpn.rs b/crates/vp-protocol/src/openvpn.rs
+index 7809c1c..bdc8397 100644
+--- a/crates/vp-protocol/src/openvpn.rs
++++ b/crates/vp-protocol/src/openvpn.rs
+@@ -2334,7 +2334,9 @@ impl Outbound for OpenVpnOutbound {
+         Err(Error::Proto("openvpn 连接重试耗尽"))
+     }
+ 
+-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
++    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
++        // 隧道内栈只认 IP：会话目标是域名时先解析，别把 Fake-IP 塞进隧道
++        let fixed = crate::udp_target::ip_only_session_target(dst).await?;
+         let core = self.get_or_connect().await?;
+         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<
+             Result<(mpsc::Receiver<UpMsg>, mpsc::Sender<DownMsg>)>,
+@@ -2351,6 +2353,7 @@ impl Outbound for OpenVpnOutbound {
+             up_rx,
+             down_tx,
+             local: SocketAddr::new(std::net::IpAddr::V4(core.local_v4), 0),
++            fixed_dst: fixed,
+         }))
+     }
+ 
+@@ -2389,6 +2392,8 @@ pub struct OvpnUdpConn {
+     down_tx: mpsc::Sender<DownMsg>,
+     /// 隧道内本机地址（回包 UdpPacket.dst 填充）
+     local: SocketAddr,
++    /// 会话目标是域名时的已解析地址（栈内只能走 IP）
++    fixed_dst: Option<SocketAddr>,
+ }
+ 
+ #[async_trait::async_trait]
+@@ -2396,7 +2401,7 @@ impl PacketConn for OvpnUdpConn {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         self.down_tx
+             .send(DownMsg::Udp {
+-                dst: pkt.dst,
++                dst: crate::udp_target::ip_only_dst(self.fixed_dst, pkt),
+                 data: pkt.data.to_vec(),
+             })
+             .await
+diff --git a/crates/vp-protocol/src/snell.rs b/crates/vp-protocol/src/snell.rs
+index 685bbf3..84be8f1 100644
+--- a/crates/vp-protocol/src/snell.rs
++++ b/crates/vp-protocol/src/snell.rs
+@@ -812,6 +812,7 @@ impl Outbound for SnellOutbound {
+         Ok(Box::new(SnellPacketConn {
+             stream: tokio::sync::Mutex::new(stream),
+             local_addr,
++            target: dst.clone(),
+         }))
+     }
+ 
+@@ -827,13 +828,15 @@ impl Outbound for SnellOutbound {
+ struct SnellPacketConn {
+     stream: tokio::sync::Mutex<Box<dyn ProxyStream>>,
+     local_addr: SocketAddr,
++    target: DstAddr,
+ }
+ 
+ #[async_trait]
+ impl PacketConn for SnellPacketConn {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         let mut msg = Vec::with_capacity(32 + pkt.data.len());
+-        let dst = DstAddr::ip(pkt.dst.ip(), pkt.dst.port());
++        // 统一目标模型：会话目标为域名时下发域名，避免把 Fake-IP 发往远端
++        let dst = vp_core::effective_udp_dst(&self.target, pkt);
+         encode_socks_addr(&dst, &mut msg);
+         msg.extend_from_slice(&(pkt.data.len() as u16).to_be_bytes());
+         msg.extend_from_slice(&pkt.data);
+diff --git a/crates/vp-protocol/src/ss.rs b/crates/vp-protocol/src/ss.rs
+index a5e232e..ce978db 100644
+--- a/crates/vp-protocol/src/ss.rs
++++ b/crates/vp-protocol/src/ss.rs
+@@ -479,12 +479,13 @@ impl Outbound for SsOutbound {
+         self.udp
+     }
+ 
+-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
++    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
+         let conn = crate::udp_out::SsUdpConn::bind(
+             &self.server,
+             self.port,
+             self.cipher.clone(),
+             self.key.clone(),
++            dst.clone(),
+         )
+         .await?;
+         Ok(Box::new(conn))
+diff --git a/crates/vp-protocol/src/tuic.rs b/crates/vp-protocol/src/tuic.rs
+index 90ab4d6..8f6147b 100644
+--- a/crates/vp-protocol/src/tuic.rs
++++ b/crates/vp-protocol/src/tuic.rs
+@@ -481,15 +481,9 @@ impl Drop for TuicPacketConn {
+ #[async_trait]
+ impl PacketConn for TuicPacketConn {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+-        let dst_to_encode =
+-            if pkt.dst.ip().is_loopback() || matches!(self.target.host, Host::Domain(_)) {
+-                &self.target
+-            } else {
+-                &DstAddr {
+-                    host: Host::Ip(pkt.dst.ip()),
+-                    port: pkt.dst.port(),
+-                }
+-            };
++        // 统一目标模型：会话目标是域名时下发域名，占位地址时回落到会话目标。
++        let dst = crate::udp_target::effective_udp_dst(&self.target, pkt);
++        let dst_to_encode = &dst;
+         let pkt_id = self.pkt.fetch_add(1, Ordering::Relaxed);
+         if self.over_stream {
+             for m in packet_frames(self.assoc, pkt_id, dst_to_encode, &pkt.data, usize::MAX) {
+diff --git a/crates/vp-protocol/src/udp_out.rs b/crates/vp-protocol/src/udp_out.rs
+index bd006cf..14dcefd 100644
+--- a/crates/vp-protocol/src/udp_out.rs
++++ b/crates/vp-protocol/src/udp_out.rs
+@@ -20,6 +20,8 @@ pub struct Socks5PacketConn {
+     /// 控制连接（drop 即结束关联）
+     _ctrl: TcpStream,
+     relay: Arc<UdpSocket>,
++    /// 会话目标：域名目标时下发域名，不能把 Fake-IP 发给代理服务端
++    target: DstAddr,
+ }
+ 
+ pub async fn socks5_udp_connect(
+@@ -27,6 +29,7 @@ pub async fn socks5_udp_connect(
+     port: u16,
+     username: &Option<String>,
+     password: &Option<String>,
++    target: DstAddr,
+ ) -> Result<Socks5PacketConn> {
+     let mut ctrl =
+         vp_transport::dial_tcp_multi(server, port, std::time::Duration::from_secs(8)).await?;
+@@ -102,25 +105,21 @@ pub async fn socks5_udp_connect(
+     Ok(Socks5PacketConn {
+         _ctrl: ctrl,
+         relay: Arc::new(relay),
++        target,
+     })
+ }
+ 
+ /// SOCKS5 UDP 直发句柄：帧编码无共享状态，NAT 命中时绕过 mpsc 队列
+ struct Socks5SendHandle {
+     relay: Arc<UdpSocket>,
++    target: DstAddr,
+ }
+ 
+ #[async_trait]
+ impl PacketSend for Socks5SendHandle {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         let mut dgram = vec![0x00, 0x00, 0x00]; // rsv rsv frag
+-        encode_socks_addr(
+-            &DstAddr {
+-                host: vp_common::Host::Ip(pkt.dst.ip()),
+-                port: pkt.dst.port(),
+-            },
+-            &mut dgram,
+-        );
++        encode_socks_addr(&vp_core::effective_udp_dst(&self.target, pkt), &mut dgram);
+         dgram.extend_from_slice(&pkt.data);
+         self.relay.send(&dgram).await?;
+         Ok(())
+@@ -131,16 +130,7 @@ impl PacketSend for Socks5SendHandle {
+ impl PacketConn for Socks5PacketConn {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         let mut dgram = vec![0x00, 0x00, 0x00]; // rsv rsv frag
+-        encode_socks_addr(
+-            &DstAddr {
+-                host: match pkt.dst.ip() {
+-                    std::net::IpAddr::V4(v4) => vp_common::Host::Ip(std::net::IpAddr::V4(v4)),
+-                    std::net::IpAddr::V6(v6) => vp_common::Host::Ip(std::net::IpAddr::V6(v6)),
+-                },
+-                port: pkt.dst.port(),
+-            },
+-            &mut dgram,
+-        );
++        encode_socks_addr(&vp_core::effective_udp_dst(&self.target, pkt), &mut dgram);
+         dgram.extend_from_slice(&pkt.data);
+         self.relay.send(&dgram).await?;
+         Ok(())
+@@ -173,6 +163,7 @@ impl PacketConn for Socks5PacketConn {
+     fn send_handle(&self) -> Option<std::sync::Arc<dyn PacketSend>> {
+         Some(std::sync::Arc::new(Socks5SendHandle {
+             relay: self.relay.clone(),
++            target: self.target.clone(),
+         }))
+     }
+ }
+@@ -200,16 +191,12 @@ pub(crate) fn ss_encode_client_udp_dgram(
+     key: &[u8],
+     session_id: [u8; 8],
+     packet_id: u64,
++    target: &DstAddr,
+     pkt: &UdpPacket,
+ ) -> Result<Vec<u8>> {
+     let mut addr_payload = Vec::with_capacity(pkt.data.len() + 24);
+-    encode_socks_addr(
+-        &DstAddr {
+-            host: vp_common::Host::Ip(pkt.dst.ip()),
+-            port: pkt.dst.port(),
+-        },
+-        &mut addr_payload,
+-    );
++    // 统一目标模型：会话目标是域名时下发域名，避免把 Fake-IP 发往远端
++    encode_socks_addr(&vp_core::effective_udp_dst(target, pkt), &mut addr_payload);
+     addr_payload.extend_from_slice(&pkt.data);
+ 
+     if cipher.is_2022 {
+@@ -323,13 +310,21 @@ struct SsSendHandle {
+     server: std::net::SocketAddr,
+     session_id: [u8; 8],
+     packet_id: Arc<AtomicU64>,
++    target: DstAddr,
+ }
+ 
+ #[async_trait]
+ impl PacketSend for SsSendHandle {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         let pid = self.packet_id.fetch_add(1, Ordering::Relaxed);
+-        let dgram = ss_encode_client_udp_dgram(&self.cipher, &self.key, self.session_id, pid, pkt)?;
++        let dgram = ss_encode_client_udp_dgram(
++            &self.cipher,
++            &self.key,
++            self.session_id,
++            pid,
++            &self.target,
++            pkt,
++        )?;
+         self.sock.send_to(&dgram, self.server).await?;
+         Ok(())
+     }
+@@ -343,6 +338,8 @@ pub struct SsUdpConn {
+     session_id: [u8; 8],
+     packet_id: Arc<AtomicU64>,
+     recv_state: Mutex<()>,
++    /// 会话目标：域名目标时下发域名，避免把 Fake-IP 发往远端
++    target: DstAddr,
+ }
+ 
+ impl SsUdpConn {
+@@ -351,6 +348,7 @@ impl SsUdpConn {
+         server_port: u16,
+         cipher: vp_crypto::ss::Cipher,
+         key: Vec<u8>,
++        target: DstAddr,
+     ) -> Result<Self> {
+         let server = vp_transport::resolve_node_addrs(server_host, server_port).await?[0];
+         let bind_addr: std::net::SocketAddr = if server.is_ipv6() {
+@@ -369,6 +367,7 @@ impl SsUdpConn {
+             session_id,
+             packet_id: Arc::new(AtomicU64::new(0)),
+             recv_state: Mutex::new(()),
++            target,
+         })
+     }
+ }
+@@ -377,7 +376,14 @@ impl SsUdpConn {
+ impl PacketConn for SsUdpConn {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         let pid = self.packet_id.fetch_add(1, Ordering::Relaxed);
+-        let dgram = ss_encode_client_udp_dgram(&self.cipher, &self.key, self.session_id, pid, pkt)?;
++        let dgram = ss_encode_client_udp_dgram(
++            &self.cipher,
++            &self.key,
++            self.session_id,
++            pid,
++            &self.target,
++            pkt,
++        )?;
+         self.sock.send_to(&dgram, self.server).await?;
+         Ok(())
+     }
+@@ -390,6 +396,7 @@ impl PacketConn for SsUdpConn {
+             server: self.server,
+             session_id: self.session_id,
+             packet_id: self.packet_id.clone(),
++            target: self.target.clone(),
+         }))
+     }
+ 
+diff --git a/crates/vp-protocol/src/udp_target.rs b/crates/vp-protocol/src/udp_target.rs
+new file mode 100644
+index 0000000..73c6bf8
+--- /dev/null
++++ b/crates/vp-protocol/src/udp_target.rs
+@@ -0,0 +1,148 @@
++//! UDP 转发目标的统一裁决。
++//!
++//! TUN / Fake-IP 场景下，数据报里的目标 IP 常常是只在本机有意义的虚拟地址
++//! （198.18.x.x）。协议出站发送时必须用"实际转发目标"：会话目标是域名就发域名，
++//! 只有确实需要 IP 的协议栈（WireGuard / OpenVPN / MASQUE / packetaddr）才解析。
++
++use std::net::{IpAddr, Ipv4Addr, SocketAddr};
++
++use vp_common::{DstAddr, Host, Result};
++use vp_core::UdpPacket;
++
++/// 能承载域名的协议直接调用它取目标地址。
++pub fn effective_udp_dst(target: &DstAddr, pkt: &UdpPacket) -> DstAddr {
++    vp_core::effective_udp_dst(target, pkt)
++}
++
++/// 只能承载 IP 的协议栈：把统一目标解析成 SocketAddr。
++pub async fn resolve_udp_dst(target: &DstAddr, pkt: &UdpPacket) -> Result<SocketAddr> {
++    resolve_dst_socket(&effective_udp_dst(target, pkt)).await
++}
++
++/// 只能携带 IP 的协议栈（WireGuard / OpenVPN / MASQUE / packetaddr）：
++/// 会话目标是域名时在建立会话阶段解析一次，这类协议的一条会话只服务一个目标。
++///
++/// 返回 `None` 表示会话目标是具体 IP，后续数据报沿用各自的目标地址
++/// （保持 Full-Cone / 多点目标语义）。
++pub async fn ip_only_session_target(target: &DstAddr) -> Result<Option<SocketAddr>> {
++    match &target.host {
++        Host::Ip(_) => Ok(None),
++        Host::Domain(_) => {
++            let s = resolve_dst_socket(target).await?;
++            if s.ip().is_unspecified() {
++                return Err(vp_common::Error::Addr(format!(
++                    "UDP 会话目标 {} 无法解析为 IP",
++                    target
++                )));
++            }
++            Ok(Some(s))
++        }
++    }
++}
++
++/// 只能携带 IP 的协议栈发送时的目标地址裁决。
++pub fn ip_only_dst(fixed: Option<SocketAddr>, pkt: &UdpPacket) -> SocketAddr {
++    match fixed {
++        Some(addr) => addr,
++        None => match pkt.dst.ip() {
++            IpAddr::V4(_) => pkt.dst,
++            IpAddr::V6(_) => pkt.dst,
++        },
++    }
++}
++
++/// 把目标地址解析成 SocketAddr（域名走全局解析器，再退回系统解析）。
++pub async fn resolve_dst_socket(dst: &DstAddr) -> Result<SocketAddr> {
++    match &dst.host {
++        Host::Ip(ip) => Ok(SocketAddr::new(*ip, dst.port)),
++        Host::Domain(d) => {
++            if let Some((resolver, ipv6)) = vp_transport::global_node_resolver() {
++                if let Ok(ips) = resolver.resolve_domain(d, ipv6).await {
++                    if let Some(ip) = ips.first() {
++                        return Ok(SocketAddr::new(*ip, dst.port));
++                    }
++                }
++            }
++            if let Ok(mut it) = tokio::net::lookup_host((d.as_str(), dst.port)).await {
++                if let Some(addr) = it.next() {
++                    return Ok(addr);
++                }
++            }
++            Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), dst.port))
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use bytes::Bytes;
++    use std::net::{IpAddr, Ipv6Addr};
++
++    fn pkt(dst: &str) -> UdpPacket {
++        UdpPacket {
++            src: "172.19.0.2:12000".parse().unwrap(),
++            dst: dst.parse().unwrap(),
++            data: Bytes::from_static(b"x"),
++        }
++    }
++
++    #[test]
++    fn domain_target_wins_over_fake_ip() {
++        let target = DstAddr::new("www.example.com", 443);
++        let d = effective_udp_dst(&target, &pkt("198.18.0.7:443"));
++        assert_eq!(d.host, Host::Domain("www.example.com".into()));
++        assert_eq!(d.port, 443);
++    }
++
++    #[test]
++    fn placeholder_targets_fall_back_to_session_target() {
++        let target = DstAddr::ip("203.0.113.9".parse().unwrap(), 5353);
++        for placeholder in ["0.0.0.0:5353", "127.0.0.1:5353"] {
++            let d = effective_udp_dst(&target, &pkt(placeholder));
++            assert_eq!(d.host.to_string(), "203.0.113.9");
++        }
++    }
++
++    #[test]
++    fn per_datagram_target_is_kept_for_multi_target_sessions() {
++        let target = DstAddr::ip("203.0.113.9".parse().unwrap(), 443);
++        let d = effective_udp_dst(&target, &pkt("198.51.100.20:8443"));
++        assert_eq!(d.host.to_string(), "198.51.100.20");
++        assert_eq!(d.port, 8443);
++    }
++
++    #[test]
++    fn ip_only_dst_uses_resolved_session_target() {
++        let fixed: SocketAddr = "203.0.113.9:443".parse().unwrap();
++        assert_eq!(ip_only_dst(Some(fixed), &pkt("198.18.0.7:443")), fixed);
++        // 会话目标本身是 IP 时沿用数据报目标（多点目标语义不变）
++        assert_eq!(
++            ip_only_dst(None, &pkt("198.51.100.20:8443")).to_string(),
++            "198.51.100.20:8443"
++        );
++        // IPv6 目标同样保留
++        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
++        assert_eq!(ip_only_dst(None, &pkt("[2001:db8::1]:443")), v6);
++    }
++
++    #[tokio::test]
++    async fn ip_only_session_target_passes_ips_through() {
++        let ip_target = DstAddr::ip("203.0.113.9".parse().unwrap(), 443);
++        assert_eq!(ip_only_session_target(&ip_target).await.unwrap(), None);
++    }
++
++    #[tokio::test]
++    async fn resolve_dst_socket_returns_ip_for_literal() {
++        let target = DstAddr::ip("203.0.113.9".parse().unwrap(), 443);
++        assert_eq!(
++            resolve_dst_socket(&target).await.unwrap(),
++            "203.0.113.9:443".parse::<SocketAddr>().unwrap()
++        );
++        let v6 = DstAddr::ip(IpAddr::V6(Ipv6Addr::LOCALHOST), 53);
++        assert_eq!(
++            resolve_dst_socket(&v6).await.unwrap(),
++            "[::1]:53".parse::<SocketAddr>().unwrap()
++        );
++    }
++}
+diff --git a/crates/vp-protocol/src/uot.rs b/crates/vp-protocol/src/uot.rs
+index d9cd628..d7ca6c7 100644
+--- a/crates/vp-protocol/src/uot.rs
++++ b/crates/vp-protocol/src/uot.rs
+@@ -519,20 +519,8 @@ impl<S: ProxyStream> StreamPacketConn<S> {
+ impl<S: ProxyStream> PacketConn for StreamPacketConn<S> {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         // 目标是域名时帧里写域名，由远端解析：TUN + Fake-IP 下 pkt.dst 是 198.18.x.x 这类
+-        // 只在本机有意义的地址，原样发给远端就是黑洞（同 hysteria2 的处理）。
+-        // pkt.dst 为占位（未指定 / 回环）时也用会话目标；但会话目标本身就是回环时，
+-        // 发往别的回环端口是真实的多目标（XUDP / packetaddr full-cone），不能替换
+-        let use_target = match &self.target.host {
+-            Host::Domain(_) => true,
+-            Host::Ip(t) => {
+-                pkt.dst.ip().is_unspecified() || (pkt.dst.ip().is_loopback() && !t.is_loopback())
+-            }
+-        };
+-        let mut dst = if use_target {
+-            self.target.clone()
+-        } else {
+-            DstAddr::ip(pkt.dst.ip(), pkt.dst.port())
+-        };
++        // 只在本机有意义的地址，原样发给远端就是黑洞。统一目标模型见 `udp_target`。
++        let mut dst = crate::udp_target::effective_udp_dst(&self.target, pkt);
+         // packetaddr 只能带 IP：域名目标先在本地解析
+         if matches!(self.framing, PacketFraming::PacketAddr { .. })
+             && matches!(dst.host, Host::Domain(_))
+diff --git a/crates/vp-protocol/src/wireguard.rs b/crates/vp-protocol/src/wireguard.rs
+index eee98ba..2d078cd 100644
+--- a/crates/vp-protocol/src/wireguard.rs
++++ b/crates/vp-protocol/src/wireguard.rs
+@@ -669,6 +669,8 @@ pub struct WgUdpConn {
+     down_tx: mpsc::Sender<DownMsg>,
+     /// 隧道内本机地址（回包 UdpPacket.dst 填充）
+     local: SocketAddr,
++    /// 会话目标是域名时的已解析地址（栈内只能走 IP）
++    fixed_dst: Option<SocketAddr>,
+ }
+ 
+ #[async_trait::async_trait]
+@@ -676,7 +678,7 @@ impl PacketConn for WgUdpConn {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         self.down_tx
+             .send(DownMsg::Udp {
+-                dst: pkt.dst,
++                dst: crate::udp_target::ip_only_dst(self.fixed_dst, pkt),
+                 data: pkt.data.to_vec(),
+             })
+             .await
+@@ -870,7 +872,9 @@ impl Outbound for WgOutbound {
+         Ok(Box::new(WgTcpStream::new(up_rx, down_tx)))
+     }
+ 
+-    async fn connect_packet(&self, _sess: &Session, _dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
++    async fn connect_packet(&self, _sess: &Session, dst: &DstAddr) -> Result<Box<dyn PacketConn>> {
++        // 隧道内栈只认 IP：会话目标是域名时先解析，别把 Fake-IP 塞进 WireGuard
++        let fixed = crate::udp_target::ip_only_session_target(dst).await?;
+         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<
+             Result<(mpsc::Receiver<UpMsg>, mpsc::Sender<DownMsg>)>,
+         >();
+@@ -886,6 +890,7 @@ impl Outbound for WgOutbound {
+             up_rx,
+             down_tx,
+             local: SocketAddr::new(std::net::IpAddr::V4(self.core.local_v4), 0),
++            fixed_dst: fixed,
+         }))
+     }
+ 

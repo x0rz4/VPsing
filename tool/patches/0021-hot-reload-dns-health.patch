@@ -1,0 +1,1356 @@
+diff --git a/crates/vp-app/src/api.rs b/crates/vp-app/src/api.rs
+index 0cae87e..e404ff7 100644
+--- a/crates/vp-app/src/api.rs
++++ b/crates/vp-app/src/api.rs
+@@ -44,6 +44,8 @@ pub struct ApiState {
+     pub restart_required_fields: Arc<RwLock<Vec<String>>>,
+     /// 多用户管理器（控制面动态管理 + 认证配额限速）
+     pub user_manager: Arc<vp_core::UserManager>,
++    /// 后台刷新任务登记处：PUT /configs 热重载时旧的一代必须停掉
++    pub background_tasks: crate::BackgroundTasks,
+ }
+ 
+ /// 监听已建立的 controller：启动 accept 循环（同步返回，切断类型环）
+diff --git a/crates/vp-app/src/api/configs.rs b/crates/vp-app/src/api/configs.rs
+index 0103ac5..e836b6e 100644
+--- a/crates/vp-app/src/api/configs.rs
++++ b/crates/vp-app/src/api/configs.rs
+@@ -19,6 +19,7 @@ pub(crate) async fn reload_into(
+         conns: &st.conns,
+         dns_handle: &st.dns_handle,
+         restart_required_fields: &st.restart_required_fields,
++        background_tasks: &st.background_tasks,
+     };
+     let restart_fields = crate::commit_reload(&target, path, text, fmt, dir)
+         .await
+@@ -43,6 +44,12 @@ pub(crate) async fn handle_configs_get(
+     }
+     let dns_st = st.dns_status.read().unwrap().clone();
+     let restart_fields = st.restart_required_fields.read().unwrap().clone();
++    // 轻量健康检查字段：宿主按需读取即可判断"内核活着但数据面已经不动了"，
++    // 不需要持续探测，也不会因为单个测试网址不通就判定 VPN 失效。
++    let last_forward_ms = st.stats.last_forward_ms.load(std::sync::atomic::Ordering::Relaxed);
++    let idle_seconds = st.stats.idle_seconds();
++    let active_connections = st.stats.snapshot().connections;
++    let exit_outbound = router.effective_outbound_name();
+     reply(
+         stream,
+         200,
+@@ -53,6 +60,10 @@ pub(crate) async fn handle_configs_get(
+             "dns": dns_st,
+             "restart_required": !restart_fields.is_empty(),
+             "restart_required_fields": restart_fields,
++            "last_forward_ms": last_forward_ms,
++            "idle_seconds": idle_seconds,
++            "active_connections": active_connections,
++            "exit_outbound": exit_outbound,
+         }),
+     )
+     .await;
+diff --git a/crates/vp-app/src/api/tests.rs b/crates/vp-app/src/api/tests.rs
+index 37fa388..87e89ee 100644
+--- a/crates/vp-app/src/api/tests.rs
++++ b/crates/vp-app/src/api/tests.rs
+@@ -471,6 +471,208 @@ rules:
+     let _ = app;
+ }
+ 
++/// /configs 的健康字段：宿主按需读一次就能判断"内核在跑但数据面不转发"，
++/// 不用持续探测，也不会因为单个测试网址不通就判定 VPN 失效。
++#[tokio::test]
++async fn configs_exposes_lightweight_health_fields() {
++    let ctl_port = {
++        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        l.local_addr().unwrap().port()
++    };
++    let ctl_addr = format!("127.0.0.1:{ctl_port}");
++    let dir = std::env::temp_dir().join(format!("vpcore_health_{}", std::process::id()));
++    let _ = std::fs::create_dir_all(&dir);
++    let cfg = format!(
++        r#"
++mixed-port: 0
++external-controller: {ctl_addr}
++bind-address: 127.0.0.1
++proxies:
++  - {{name: NodeA, type: trojan, server: 127.0.0.1, port: 1, password: pass}}
++proxy-groups:
++  - {{name: PROXY, type: select, proxies: [NodeA]}}
++rules:
++  - MATCH,PROXY
++"#
++    );
++    let app = App::start(&cfg, vp_config::Format::Yaml, &dir, true)
++        .await
++        .unwrap();
++
++    let (status, body) = http_get(&ctl_addr, "/configs", None).await;
++    assert_eq!(status, 200);
++    // 还没转发过任何字节：last_forward_ms 是 0、idle_seconds 是 null，而不是假装有流量
++    assert!(body.contains("\"last_forward_ms\":0"), "body={body}");
++    assert!(body.contains("\"idle_seconds\":null"), "body={body}");
++    assert!(body.contains("\"active_connections\":0"), "body={body}");
++    // 出口节点跟着当前模式走，不用宿主自己去猜哪个组算主组
++    assert!(body.contains("\"exit_outbound\":\"NodeA\""), "body={body}");
++
++    // 记一笔转发后字段立刻反映"最近还在动"
++    app.stats.add_up(128);
++    let (_, body) = http_get(&ctl_addr, "/configs", None).await;
++    assert!(!body.contains("\"last_forward_ms\":0"), "body={body}");
++    assert!(body.contains("\"idle_seconds\":0"), "body={body}");
++
++    let _ = std::fs::remove_dir_all(&dir);
++    let _ = app;
++}
++
++/// 热重载换代后台刷新任务：旧一代必须被停掉，否则拿着旧规则继续跑，
++/// 还会把旧规则 swap 进刚换上的新 Router。
++#[tokio::test]
++async fn reload_replaces_rule_refresh_generation() {
++    let dir = std::env::temp_dir().join(format!("vpcore_bg_{}", std::process::id()));
++    let _ = std::fs::create_dir_all(&dir);
++    let cfg = r#"
++mixed-port: 0
++proxies: []
++rules: ['MATCH,DIRECT']
++"#;
++    let app = App::start(cfg, vp_config::Format::Yaml, &dir, true)
++        .await
++        .unwrap();
++    assert!(app.background_tasks.is_empty(), "没有 rule-provider 时不该有刷新任务");
++
++    // 加一个带 url 的 rule-provider（interval > 0 才会起定时任务）。
++    // 起一个本地服务器，否则加载阶段就会因为拉不到内容而整体失败。
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    tokio::spawn(async move {
++        loop {
++            let Ok((mut client, _)) = listener.accept().await else { break };
++            tokio::spawn(async move {
++                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
++                let mut lines = BufReader::new(&mut client).lines();
++                while let Ok(Some(line)) = lines.next_line().await {
++                    if line.is_empty() { break; }
++                }
++                let body = "payload:\n  - '+.example.com'\n";
++                let reply = format!(
++                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++                    body.len()
++                );
++                let _ = client.write_all(reply.as_bytes()).await;
++            });
++        }
++    });
++    let with_provider = format!(
++        r#"
++mixed-port: 0
++proxies: []
++rules: ['MATCH,DIRECT']
++rule-providers:
++  p1:
++    type: http
++    behavior: domain
++    url: http://{addr}/p1
++    path: source-0000000000000000000000000000000000000000000000000000000000000000.rules
++    interval: 3600
++"#
++    );
++    app.reload_with_text(&with_provider)
++        .await
++        .expect("热重载失败会保留旧配置，这里应当成功");
++    let first_gen = app.background_tasks.len();
++    assert_eq!(first_gen, 1, "新生成了 1 个 rule-provider 刷新任务");
++
++    // 再次热重载：旧的一代被 abort，新的一代补上，数量不能累加
++    app.reload_with_text(&with_provider).await.unwrap();
++    assert_eq!(
++        app.background_tasks.len(),
++        1,
++        "重载后旧任务必须换代，不能越积越多"
++    );
++
++    // 新配置里没有 rule-provider：旧任务全部停掉，不再有后台刷新
++    app.reload_with_text(cfg).await.unwrap();
++    assert_eq!(app.background_tasks.len(), 0);
++
++    let _ = std::fs::remove_dir_all(&dir);
++    let _ = app;
++}
++
++/// proxy-provider 的定时刷新任务不随热重载换代：它只持有 App 弱引用，
++/// 靠 `app.reload()` 应用新节点。热重载时把它一起 abort 掉的话，
++/// 带 proxy-providers 的订阅第一次热重载后就再也不自动更新节点列表了。
++#[tokio::test]
++async fn reload_keeps_proxy_provider_refresh_alive() {
++    let dir = std::env::temp_dir().join(format!("vpcore_proxy_bg_{}", std::process::id()));
++    let _ = std::fs::create_dir_all(&dir);
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    tokio::spawn(async move {
++        loop {
++            let Ok((mut client, _)) = listener.accept().await else { break };
++            tokio::spawn(async move {
++                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
++                let mut first = String::new();
++                {
++                    let mut lines = BufReader::new(&mut client).lines();
++                    while let Ok(Some(line)) = lines.next_line().await {
++                        if line.is_empty() {
++                            break;
++                        }
++                        if first.is_empty() {
++                            first = line;
++                        }
++                    }
++                }
++                // 同一个本地服务器按路径分别给 rule-provider 与 proxy-provider 供内容
++                let body = if first.contains("/pp1") {
++                    "proxies:\n  - {name: NodeA, type: socks5, server: 127.0.0.1, port: 1080}\n"
++                } else {
++                    "payload:\n  - '+.example.com'\n"
++                };
++                let reply = format!(
++                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++                    body.len()
++                );
++                let _ = client.write_all(reply.as_bytes()).await;
++            });
++        }
++    });
++    let cfg = format!(
++        r#"
++mixed-port: 0
++proxies: []
++proxy-providers:
++  pp1:
++    type: http
++    url: http://{addr}/pp1
++    path: pp1.yaml
++    interval: 3600
++proxy-groups:
++  - {{name: PROXY, type: select, use: [pp1]}}
++rules: ['MATCH,PROXY']
++rule-providers:
++  p1:
++    type: http
++    behavior: domain
++    url: http://{addr}/p1
++    path: source-0000000000000000000000000000000000000000000000000000000000000000.rules
++    interval: 3600
++"#
++    );
++    let app = App::start(&cfg, vp_config::Format::Yaml, &dir, true)
++        .await
++        .unwrap();
++    assert_eq!(app.background_tasks.rule_refresh_len(), 1);
++    assert_eq!(app.background_tasks.live_proxy_refresh_len(), 1);
++
++    // 热重载换掉 rule-provider 那一代，proxy-provider 的刷新任务必须还在跑
++    app.reload_with_text(&cfg).await.unwrap();
++    assert_eq!(app.background_tasks.rule_refresh_len(), 1);
++    assert_eq!(
++        app.background_tasks.live_proxy_refresh_len(),
++        1,
++        "热重载不能把 proxy-provider 的定时刷新任务一起停掉"
++    );
++
++    let _ = std::fs::remove_dir_all(&dir);
++    let _ = app;
++}
++
+ fn parse_http(buf: &[u8]) -> (u16, String) {
+     let text = String::from_utf8_lossy(buf);
+     let status: u16 = text
+diff --git a/crates/vp-app/src/lib.rs b/crates/vp-app/src/lib.rs
+index ebf6e89..d925cd8 100644
+--- a/crates/vp-app/src/lib.rs
++++ b/crates/vp-app/src/lib.rs
+@@ -2,6 +2,7 @@
+ 
+ pub mod api;
+ pub mod consts;
++pub mod logger;
+ 
+ use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+@@ -21,6 +22,97 @@ use vp_rule::{CompileEnv, geosite::GeoSiteDb};
+ 
+ type StartRefresh = Box<dyn FnOnce(std::sync::Weak<RouterHandle>) -> tokio::task::JoinHandle<()> + Send>;
+ 
++/// 后台定时刷新任务（rule-provider / proxy-provider）的句柄登记处。
++///
++/// 以前这些任务是 fire-and-forget 的 detached task：热重载换掉配置后，
++/// 旧任务还在按旧配置继续拉取、甚至用旧规则去 swap 新 Router。
++/// 现在统一登记，重载时先 abort 旧的一批再按新配置重建。
++///
++/// 两类任务的生命周期不同，分开登记：
++/// - rule-provider 刷新任务绑定的是"这一代配置"（rules_spec / providers /
++///   geosite…），热重载后整代作废，必须 abort 再按新配置重建；
++/// - proxy-provider 刷新任务只持有 App 弱引用，靠 `app.reload()` 应用新节点，
++///   热重载后仍是同一个 App，不能跟着 rule-provider 一起被停掉。
++#[derive(Clone, Default)]
++pub struct BackgroundTasks {
++    rule_handles: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
++    proxy_handles: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
++}
++
++impl BackgroundTasks {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// 登记 proxy-provider 定时刷新任务（跨热重载存活）。
++    pub fn register_proxy(&self, handle: &tokio::task::JoinHandle<()>) {
++        self.proxy_handles
++            .lock()
++            .unwrap()
++            .push(handle.abort_handle());
++    }
++
++    /// 登记当前这一代 rule-provider 刷新任务。
++    pub fn register_rule_refresh(&self, handles: Vec<tokio::task::AbortHandle>) {
++        if handles.is_empty() {
++            return;
++        }
++        self.rule_handles.lock().unwrap().extend(handles);
++    }
++
++    /// 只中止 rule-provider 那一代刷新任务（热重载换配置前调用）。
++    ///
++    /// proxy-provider 的刷新任务不能一起停：它们靠 App 弱引用活着，
++    /// 热重载后还要按新配置继续定时刷新节点列表。
++    pub fn abort_rule_refresh(&self) {
++        let handles = {
++            let mut guard = self.rule_handles.lock().unwrap();
++            std::mem::take(&mut *guard)
++        };
++        for handle in handles {
++            handle.abort();
++        }
++    }
++
++    /// 中止全部后台刷新任务（rule-provider 与 proxy-provider 都停）。
++    pub fn abort_all(&self) {
++        self.abort_rule_refresh();
++        let handles = {
++            let mut guard = self.proxy_handles.lock().unwrap();
++            std::mem::take(&mut *guard)
++        };
++        for handle in handles {
++            handle.abort();
++        }
++    }
++
++    pub fn rule_refresh_len(&self) -> usize {
++        self.rule_handles.lock().unwrap().len()
++    }
++
++    pub fn proxy_refresh_len(&self) -> usize {
++        self.proxy_handles.lock().unwrap().len()
++    }
++
++    /// 仍在运行的 proxy-provider 刷新任务数（热重载后它们必须还活着）。
++    pub fn live_proxy_refresh_len(&self) -> usize {
++        self.proxy_handles
++            .lock()
++            .unwrap()
++            .iter()
++            .filter(|h| !h.is_finished())
++            .count()
++    }
++
++    pub fn len(&self) -> usize {
++        self.rule_refresh_len() + self.proxy_refresh_len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.len() == 0
++    }
++}
++
+ /// 热替换路由句柄：入站持有它，重载时替换内部 Router
+ pub struct RouterHandle {
+     inner: RwLock<Arc<InnerRouter>>,
+@@ -291,12 +383,18 @@ async fn start_tun_runtime(
+         fd: tun_cfg.fd,
+         ring_capacity: tun_cfg.ring_capacity,
+     };
+-    let tun_in = Arc::new(vp_tun::TunInbound::new(t, "tun").with_dns(
+-        pool_arc,
+-        dns,
+-        cfg.dns.fake_ip_filter.clone(),
+-        cfg.dns.is_ipv6(cfg.ipv6),
+-    ));
++    let tun_in = Arc::new(
++        vp_tun::TunInbound::new(t, "tun")
++            .with_dns(
++                pool_arc,
++                dns,
++                cfg.dns.fake_ip_filter.clone(),
++                cfg.dns.is_ipv6(cfg.ipv6),
++            )
++            // DNS 热重载（上游/hosts/过滤名单/ipv6）后数据面读实时句柄，
++            // 不必重建 TUN 也不必重启内核。
++            .with_dns_handle(dns_handle.clone()),
++    );
+     if tun_cfg.auto_route {
+         #[cfg(windows)]
+         if let Some(if_idx) = vp_transport::detect_default_physical_interface() {
+@@ -497,6 +595,8 @@ pub struct App {
+     pub port_redirect_guards: Arc<RwLock<Vec<vp_tun::port_redirect::IptablesPortRedirectGuard>>>,
+     /// Fake-IP 持久化守护者（异步防抖落盘与优雅关机）
+     pub fakeip_persister: Option<Arc<vp_dns::FakeIpPersister>>,
++    /// 后台定时刷新任务（rule-provider / proxy-provider）：热重载时 refresh 换代
++    pub background_tasks: BackgroundTasks,
+ }
+ 
+ impl App {
+@@ -650,6 +750,7 @@ impl App {
+             conns: &self.conns,
+             dns_handle: &self.dns_handle,
+             restart_required_fields: &self.restart_required_fields,
++            background_tasks: &self.background_tasks,
+         };
+         commit_reload(&ctx, meta.path, &new_text, new_fmt, new_dir).await?;
+         info!("配置已平滑热重载");
+@@ -672,6 +773,7 @@ impl App {
+             conns: &self.conns,
+             dns_handle: &self.dns_handle,
+             restart_required_fields: &self.restart_required_fields,
++            background_tasks: &self.background_tasks,
+         };
+         commit_reload(&ctx, meta.path, new_text, meta.fmt, meta.base_dir).await?;
+         info!("配置已通过文本平滑热重载");
+@@ -687,6 +789,8 @@ pub(crate) struct ReloadTarget<'a> {
+     pub conns: &'a Arc<ConnTable>,
+     pub dns_handle: &'a Arc<vp_dns::DnsRuntimeHandle>,
+     pub restart_required_fields: &'a Arc<RwLock<Vec<String>>>,
++    /// 规则刷新任务登记处：热重载换配置时旧的一代必须停掉
++    pub background_tasks: &'a BackgroundTasks,
+ }
+ 
+ /// 比对新旧配置中仅启动时绑定端口/监听套接字、不支持热更新的字段
+@@ -810,6 +914,10 @@ pub(crate) async fn commit_reload(
+     vp_tun::clear_dns_fail_cache();
+     vp_transport::set_global_node_resolver(new_dns_snap.resolver.clone(), new_dns_snap.ipv6);
+     vp_transport::tls::set_global_resolver(new_dns_snap.resolver);
++    // 旧配置那一代的 rule-provider 刷新任务必须停掉：它们拿着旧 rules_spec /
++    // 旧 providers / 旧 geosite，继续跑会把旧规则 swap 进刚换上的新 Router。
++    // 只清 rule-provider：proxy-provider 的刷新任务要跨热重载继续跑。
++    target.background_tasks.abort_rule_refresh();
+     {
+         // An old batch must never publish its rules into the reloaded router.
+         let mut active = target.router.refresh.lock().await;
+@@ -819,12 +927,20 @@ pub(crate) async fn commit_reload(
+         }
+         target.router.swap(new_app.router.current());
+         if let Some(start) = new_app.router.staged.lock().unwrap().take() {
+-            *active = Some(start(Arc::downgrade(target.router)));
++            let task = start(Arc::downgrade(target.router));
++            target
++                .background_tasks
++                .register_rule_refresh(vec![task.abort_handle()]);
++            *active = Some(task);
+         }
+     }
+     // 规则集/配置变了，之前嗅探缓存的域名可能已指向别的出站
+     vp_core::sniff::sniff_cache_clear();
+ 
++    // 日志级别也随配置热重载同步：用户改了设置只是存了配置，
++    // 内核过滤器不跟着换的话，改成 trace 看不到、改成 error 还在刷 debug。
++    crate::logger::set_log_level(&new_cfg.log_level);
++
+     *target.restart_required_fields.write().unwrap() = restart_fields.clone();
+     if !restart_fields.is_empty() {
+         warn!(
+@@ -1005,18 +1121,29 @@ impl App {
+ 
+         let dns = Arc::new(
+             if cfg.dns.enable {
+-                let policies =
+-                    vp_dns::compile_nameserver_policy(&cfg.dns.nameserver_policy, geosite.as_ref());
+-                let fallback_filter = cfg.dns.fallback_filter.as_ref().map(|ff| {
+-                    vp_dns::compile_fallback_filter(ff, geosite.as_ref(), geoip.as_ref())
+-                });
+-                Resolver::build(
++                // 缓存开关从这里一路下传到主解析器与 policy 子解析器：
++                // 以前 UI 关了"DNS 缓存"内核照样缓存，等于设置没生效。
++                let cache_enabled = cfg.dns.cache_enabled();
++                let base_resolver = Resolver::build(
+                     cfg.dns.nameserver.clone(),
+                     cfg.dns.fallback.clone(),
+-                    policies,
+-                    fallback_filter,
++                    Vec::new(),
++                    cfg.dns.fallback_filter.as_ref().map(|ff| {
++                        vp_dns::compile_fallback_filter(ff, geosite.as_ref(), geoip.as_ref())
++                    }),
+                 )
+-                .with_default_nameservers(cfg.dns.default_nameserver.clone())
++                .with_cache_enabled(cache_enabled);
++                // independent-cache=false 时所有 policy 子解析器与主解析器共用缓存表。
++                let shared_cache = (!cfg.dns.independent_cache()).then(|| base_resolver.cache_arc());
++                let policies = vp_dns::compile_nameserver_policy_with(
++                    &cfg.dns.nameserver_policy,
++                    geosite.as_ref(),
++                    shared_cache,
++                    cache_enabled,
++                );
++                base_resolver
++                    .with_policies(policies)
++                    .with_default_nameservers(cfg.dns.default_nameserver.clone())
+             } else {
+                 Resolver::system()
+             }
+@@ -1186,6 +1313,8 @@ impl App {
+         // 规则提供者定时后台更新任务（#11）：抓取与编译解耦。
+         // 各 provider 只负责按自身上报间隔抓取并投递结果，由单个协调任务在短窗口内
+         // 合并成一批：只解析变化的规则集、只编译一次、全部成功后一次替换路由。
++        // 句柄统一登记在 background_tasks，热重载时整代换代（abort 旧的再重建）。
++        let background_tasks = BackgroundTasks::new();
+         if providers.values().any(|p| p.interval > 0) {
+             let sources = cfg.rule_providers.clone();
+             let providers_state: ProviderState = Arc::new(RwLock::new(providers));
+@@ -1210,7 +1339,9 @@ impl App {
+                 })
+             });
+             if start_listeners {
+-                *router_handle.refresh.lock().await = Some(start(Arc::downgrade(&router_handle)));
++                let task = start(Arc::downgrade(&router_handle));
++                background_tasks.register_rule_refresh(vec![task.abort_handle()]);
++                *router_handle.refresh.lock().await = Some(task);
+             } else {
+                 *router_handle.staged.lock().unwrap() = Some(start);
+             }
+@@ -1519,6 +1650,7 @@ impl App {
+                     dns_handle: dns_handle.clone(),
+                     restart_required_fields: restart_required_fields.clone(),
+                     user_manager: user_manager.clone(),
++                    background_tasks: background_tasks.clone(),
+                 };
+                 let listener = tokio::net::TcpListener::bind(&addr).await?;
+                 api::spawn_on(listener, Arc::new(app_ref));
+@@ -1542,6 +1674,7 @@ impl App {
+             user_manager,
+             port_redirect_guards: Arc::new(RwLock::new(port_redirect_guards)),
+             fakeip_persister,
++            background_tasks,
+         };
+         Ok(Arc::new(app))
+     }
+@@ -1663,7 +1796,7 @@ impl App {
+                         });
+                     let app_weak = app_weak.clone();
+ 
+-                    tokio::spawn(async move {
++                    let handle = tokio::spawn(async move {
+                         let mut ticker =
+                             tokio::time::interval(std::time::Duration::from_secs(interval.max(1)));
+                         ticker.tick().await; // 消耗初始即刻 tick
+@@ -1715,6 +1848,7 @@ impl App {
+                             }
+                         }
+                     });
++                    self.background_tasks.register_proxy(&handle);
+                 }
+             }
+         }
+diff --git a/crates/vp-app/src/logger.rs b/crates/vp-app/src/logger.rs
+new file mode 100644
+index 0000000..01da023
+--- /dev/null
++++ b/crates/vp-app/src/logger.rs
+@@ -0,0 +1,43 @@
++//! 可热更新的全局日志级别。
++//!
++//! FFI 侧只会在启动时调一次 `vp_init_logger`，之后用户在设置里改日志级别
++//! 就只是保存了配置，内核过滤器还是旧的 —— 要么一直 debug 刷日志耗电，
++//! 要么改成 trace 之后什么都看不到。
++//!
++//! 这里把 reload handle 收到内核内部，配置热重载时按 `log-level` 同步更新。
++
++use std::sync::Mutex;
++
++use tracing_subscriber::{EnvFilter, Registry, layer::SubscriberExt, reload, util::SubscriberInitExt};
++
++static LOGGER_FILTER: Mutex<Option<reload::Handle<EnvFilter, Registry>>> = Mutex::new(None);
++
++/// 初始化全局日志输出；后续调用只更新过滤器。
++///
++/// 与 `vp_init_logger` 共用同一个 handle：宿主先调了 FFI 初始化，
++/// 配置热重载时也走的这里，不会出现两套过滤器互相打架。
++pub fn set_log_level(level: &str) -> bool {
++    let level = level.trim();
++    let level = if level.is_empty() { "info" } else { level };
++    let filter = EnvFilter::new(level);
++    let mut current = LOGGER_FILTER.lock().unwrap();
++    if let Some(handle) = current.as_ref() {
++        return handle.reload(filter).is_ok();
++    }
++
++    let (layer, handle) = reload::Layer::new(filter);
++    if tracing_subscriber::registry()
++        .with(layer)
++        .with(tracing_subscriber::fmt::layer())
++        .try_init()
++        .is_ok()
++    {
++        *current = Some(handle);
++    }
++    true
++}
++
++/// 当前是否已经有可更新的过滤器（宿主已初始化日志）。
++pub fn has_logger() -> bool {
++    LOGGER_FILTER.lock().unwrap().is_some()
++}
+diff --git a/crates/vp-common/src/stats.rs b/crates/vp-common/src/stats.rs
+index dfabcd7..0841f56 100644
+--- a/crates/vp-common/src/stats.rs
++++ b/crates/vp-common/src/stats.rs
+@@ -9,6 +9,11 @@ pub struct Stats {
+     pub connections: AtomicI64,
+     pub upload: AtomicU64,
+     pub download: AtomicU64,
++    /// 最近一次成功转发数据的时刻（Unix 毫秒，0 = 还没有流量）。
++    ///
++    /// 健康检查要能回答"现在到底还有没有在转发"，只看累计字节数看不出
++    /// 隧道是不是已经僵死。这里只做一次原子写入，不在数据面热路径上加锁。
++    pub last_forward_ms: AtomicU64,
+     /// 连接资源预算（缺省不限；服务端配置后生效）
+     pub conn_budget: ConnBudget,
+ }
+@@ -24,10 +29,38 @@ impl Stats {
+ 
+     pub fn add_up(&self, n: u64) {
+         self.upload.fetch_add(n, Ordering::Relaxed);
++        if n > 0 {
++            self.touch_forward();
++        }
+     }
+ 
+     pub fn add_down(&self, n: u64) {
+         self.download.fetch_add(n, Ordering::Relaxed);
++        if n > 0 {
++            self.touch_forward();
++        }
++    }
++
++    /// 记录"刚刚有数据被转发"。热路径上只读一次时钟，代价可忽略。
++    fn touch_forward(&self) {
++        let now = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_millis() as u64)
++            .unwrap_or(0);
++        self.last_forward_ms.store(now, Ordering::Relaxed);
++    }
++
++    /// 最近一次成功转发距今的秒数；还没有任何流量时返回 None。
++    pub fn idle_seconds(&self) -> Option<u64> {
++        let last = self.last_forward_ms.load(Ordering::Relaxed);
++        if last == 0 {
++            return None;
++        }
++        let now = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_millis() as u64)
++            .unwrap_or(last);
++        Some(now.saturating_sub(last) / 1000)
+     }
+ 
+     pub fn snapshot(&self) -> StatsSnapshot {
+diff --git a/crates/vp-config/src/ir.rs b/crates/vp-config/src/ir.rs
+index 599c4c5..06c31de 100644
+--- a/crates/vp-config/src/ir.rs
++++ b/crates/vp-config/src/ir.rs
+@@ -363,6 +363,9 @@ impl From<VpIr> for Config {
+             fake_ip_range: ir.dns.fake_ip.as_ref().map(|f| f.ip_range.clone()),
+             fake_ip_filter: ir.dns.fake_ip.map(|f| f.filters).unwrap_or_default(),
+             enhanced_mode: None,
++            cache_enabled: true,
++            independent_cache: true,
++            disable_cache: false,
+         };
+ 
+         let tun = ir.tun.map(|t| TunCfg {
+diff --git a/crates/vp-config/src/model.rs b/crates/vp-config/src/model.rs
+index ae9e51c..7685cf4 100644
+--- a/crates/vp-config/src/model.rs
++++ b/crates/vp-config/src/model.rs
+@@ -775,6 +775,27 @@ pub struct DnsConfig {
+     pub nameserver_policy: HashMap<String, serde_yaml::Value>,
+     #[serde(alias = "fallback-filter", alias = "fallback_filter", default)]
+     pub fallback_filter: Option<FallbackFilterConfig>,
++    /// DNS 缓存开关（Clash `dns.disable-cache` / `dns.cache-enabled` 两种写法都认）。
++    ///
++    /// 以前内核恒开缓存，UI 上的"DNS 缓存"开关只能置灰。现在关闭后解析器既不读
++    /// 也不写缓存，每次查询都打到上游。
++    #[serde(
++        alias = "cache-enabled",
++        alias = "cache_enabled",
++        default = "default_true"
++    )]
++    pub cache_enabled: bool,
++    /// Clash `dns.independent-cache`：true（默认）表示每个 nameserver-policy
++    /// 子解析器各持一张缓存表，false 表示与主解析器共用同一张表。
++    #[serde(
++        alias = "independent-cache",
++        alias = "independent_cache",
++        default = "default_true"
++    )]
++    pub independent_cache: bool,
++    /// Clash 的老写法 `disable-cache: true`，与 `cache-enabled: false` 等价。
++    #[serde(alias = "disable_cache", default)]
++    pub disable_cache: bool,
+ }
+ 
+ impl DnsConfig {
+@@ -788,6 +809,16 @@ impl DnsConfig {
+     ///
+     /// 不能拿 `tun.enable` 当前置条件 —— Android 的 TUN 恒为启用，用户关闭
+     /// Fake-IP 后内核仍会建池并返回虚拟 IP。
++    /// 缓存是否开启。`cache-enabled: false` 与 Clash 的
++    /// `disable-cache: true` 语义等价，任一为关就关。
++    pub fn cache_enabled(&self) -> bool {
++        self.cache_enabled && !self.disable_cache
++    }
++
++    pub fn independent_cache(&self) -> bool {
++        self.independent_cache
++    }
++
+     pub fn fake_ip_enabled(&self) -> bool {
+         match self.enhanced_mode.as_deref() {
+             Some(mode) => mode.eq_ignore_ascii_case("fake-ip"),
+diff --git a/crates/vp-dns/src/lib.rs b/crates/vp-dns/src/lib.rs
+index 7efebef..ae6902d 100644
+--- a/crates/vp-dns/src/lib.rs
++++ b/crates/vp-dns/src/lib.rs
+@@ -586,7 +586,7 @@ const MAX_TTL: u32 = 86400;
+ const STALE_WINDOW: Duration = Duration::from_secs(60);
+ 
+ #[derive(Debug, Clone)]
+-struct CacheEntry {
++pub struct CacheEntry {
+     /// Some = 正缓存答案；None = 负缓存（权威确认域名不存在）
+     ips: Option<Arc<Vec<IpAddr>>>,
+     at: Instant,
+@@ -602,7 +602,7 @@ struct Resolved {
+ }
+ 
+ #[derive(Default)]
+-struct CacheInner {
++pub struct CacheInner {
+     map: HashMap<(String, bool), CacheEntry>,
+ }
+ 
+@@ -657,6 +657,9 @@ pub struct Resolver {
+     fake_ip: Option<Arc<FakeIpPool>>,
+     bootstrap_servers: Vec<SocketAddr>,
+     cache: Arc<Mutex<CacheInner>>,
++    /// DNS 缓存开关（Clash `dns.disable-cache` / `dns.cache-enabled`）。
++    /// 关闭时每次都向上游查询，且不写缓存。
++    cache_enabled: bool,
+     /// stale-while-revalidate 在途刷新去重集
+     refreshing: Arc<Mutex<std::collections::HashSet<(String, bool)>>>,
+     /// ECH 配置缓存（域名 → (HTTPS 记录 ech SvcParam 字节, 记录时间)；None=确认无/查询失败）
+@@ -700,6 +703,7 @@ impl Resolver {
+             fake_ip: None,
+             bootstrap_servers: default_bootstrap_servers(),
+             cache: Arc::new(Mutex::new(CacheInner::default())),
++            cache_enabled: true,
+             refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
+             ech_cache: Mutex::new(std::collections::HashMap::new()),
+             use_system,
+@@ -727,6 +731,7 @@ impl Resolver {
+             fake_ip: None,
+             bootstrap_servers: default_bootstrap_servers(),
+             cache: Arc::new(Mutex::new(CacheInner::default())),
++            cache_enabled: true,
+             refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
+             ech_cache: Mutex::new(std::collections::HashMap::new()),
+             use_system,
+@@ -743,6 +748,7 @@ impl Resolver {
+             fake_ip: None,
+             bootstrap_servers: default_bootstrap_servers(),
+             cache: Arc::new(Mutex::new(CacheInner::default())),
++            cache_enabled: true,
+             refreshing: Arc::new(Mutex::new(std::collections::HashSet::new())),
+             ech_cache: Mutex::new(std::collections::HashMap::new()),
+             use_system: true,
+@@ -790,6 +796,29 @@ impl Resolver {
+         self
+     }
+ 
++    /// DNS 缓存总开关；关闭后不读也不写缓存。
++    pub fn with_cache_enabled(mut self, enabled: bool) -> Self {
++        self.cache_enabled = enabled;
++        self
++    }
++
++    /// 与另一份解析器共享同一张缓存表（Clash `dns.independent-cache: false`）。
++    ///
++    /// 默认每个 nameserver-policy 子解析器各自持有缓存（独立缓存）。
++    pub fn with_shared_cache(mut self, cache: Arc<Mutex<CacheInner>>) -> Self {
++        self.cache = cache;
++        self
++    }
++
++    /// 当前缓存表的句柄；用于让 policy 子解析器共享主解析器的缓存。
++    pub fn cache_arc(&self) -> Arc<Mutex<CacheInner>> {
++        self.cache.clone()
++    }
++
++    pub fn cache_enabled(&self) -> bool {
++        self.cache_enabled
++    }
++
+     pub fn fake_ip(&self) -> Option<&Arc<FakeIpPool>> {
+         self.fake_ip.as_ref()
+     }
+@@ -886,7 +915,8 @@ impl Resolver {
+             return Ok(ips);
+         }
+         let key = (domain.to_ascii_lowercase(), ipv6);
+-        {
++        // 缓存关闭时既不读也不写：用户的设置是"每次都问上游"。
++        if self.cache_enabled {
+             let c = self.cache.lock().unwrap();
+             if let Some(e) = c.map.get(&key) {
+                 let age = e.at.elapsed();
+@@ -1073,7 +1103,7 @@ impl Resolver {
+             return Ok(ips);
+         }
+         let key = (domain.to_ascii_lowercase(), ipv6);
+-        {
++        if self.cache_enabled {
+             let c = self.cache.lock().unwrap();
+             if let Some(e) = c.map.get(&key) {
+                 if e.at.elapsed() < Duration::from_secs(e.ttl.max(MIN_TTL) as u64) {
+@@ -1117,6 +1147,9 @@ impl Resolver {
+     }
+ 
+     fn cache_store(&self, key: (String, bool), ips: Arc<Vec<IpAddr>>, ttl: u32) {
++        if !self.cache_enabled {
++            return;
++        }
+         let mut c = self.cache.lock().unwrap();
+         evict_cache(&mut c.map, 1);
+         // 存储上游真实 TTL（钳制在 [MIN_TTL, MAX_TTL] 区间）
+@@ -1132,6 +1165,9 @@ impl Resolver {
+ 
+     /// 负缓存：权威 NXDOMAIN 写入，短 TTL 内同域名查询直接快速失败
+     fn cache_store_negative(&self, key: (String, bool)) {
++        if !self.cache_enabled {
++            return;
++        }
+         let mut c = self.cache.lock().unwrap();
+         evict_cache(&mut c.map, 1);
+         c.map.insert(
+@@ -1460,6 +1496,20 @@ fn split_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
+ pub fn compile_nameserver_policy(
+     policy: &std::collections::HashMap<String, serde_yaml::Value>,
+     geosite_db: Option<&vp_rule::geosite::GeoSiteDb>,
++) -> Vec<PolicyRule> {
++    compile_nameserver_policy_with(policy, geosite_db, None, true)
++}
++
++/// 带缓存策略的 nameserver-policy 编译。
++///
++/// - `shared_cache`：`Some` 时所有 policy 子解析器共用这张缓存表
++///   （Clash `dns.independent-cache: false`）；`None` 时各自独立。
++/// - `cache_enabled`：缓存总开关，关闭后子解析器同样不读不写缓存。
++pub fn compile_nameserver_policy_with(
++    policy: &std::collections::HashMap<String, serde_yaml::Value>,
++    geosite_db: Option<&vp_rule::geosite::GeoSiteDb>,
++    shared_cache: Option<Arc<Mutex<CacheInner>>>,
++    cache_enabled: bool,
+ ) -> Vec<PolicyRule> {
+     let mut rules = Vec::new();
+     for (key, val) in policy {
+@@ -1477,7 +1527,11 @@ pub fn compile_nameserver_policy(
+         if server_strs.is_empty() {
+             continue;
+         }
+-        let resolver = Arc::new(Resolver::new(server_strs));
++        let mut resolver = Resolver::new(server_strs).with_cache_enabled(cache_enabled);
++        if let Some(cache) = &shared_cache {
++            resolver = resolver.with_shared_cache(cache.clone());
++        }
++        let resolver = Arc::new(resolver);
+         let mut trie = vp_rule::domain::DomainTrie::new();
+         let mut geosite_list = Vec::new();
+ 
+@@ -2074,6 +2128,51 @@ mod tests {
+         assert_eq!(resolve_windows_interface_index("no-such-nic-xyz"), None);
+     }
+ 
++    /// DNS 缓存开关与独立缓存开关：以前内核恒开缓存且每个 policy 子解析器
++    /// 各自一张表，UI 上的两个开关改不了任何东西。
++    #[test]
++    fn cache_switch_and_shared_cache() {
++        // 关闭缓存：不写也不读
++        let disabled = Resolver::new(vec![]).with_cache_enabled(false);
++        assert!(!disabled.cache_enabled());
++        disabled.cache_store(("example.com".into(), false), Arc::new(vec![]), 60);
++        disabled.cache_store_negative(("nope.example".into(), false));
++        assert_eq!(disabled.cache_arc().lock().unwrap().map.len(), 0, "关闭后不得写缓存");
++
++        let enabled = Resolver::new(vec![]);
++        assert!(enabled.cache_enabled());
++        enabled.cache_store(
++            ("example.com".into(), false),
++            Arc::new(vec![IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))]),
++            60,
++        );
++        assert_eq!(enabled.cache_arc().lock().unwrap().map.len(), 1);
++
++        // independent-cache=false：policy 子解析器与主解析器共用同一张表
++        let mut policy = std::collections::HashMap::new();
++        policy.insert(
++            "geosite:cn".to_string(),
++            serde_yaml::Value::String("223.5.5.5".into()),
++        );
++        let alone =
++            compile_nameserver_policy_with(&policy, None, None, true);
++        assert_eq!(alone.len(), 1);
++        assert!(
++            !Arc::ptr_eq(&alone[0].resolver.cache_arc(), &enabled.cache_arc()),
++            "独立缓存下各解析器持有自己的表"
++        );
++
++        let shared = compile_nameserver_policy_with(&policy, None, Some(enabled.cache_arc()), true);
++        assert!(
++            Arc::ptr_eq(&shared[0].resolver.cache_arc(), &enabled.cache_arc()),
++            "非独立缓存下应与主解析器共用同一张表"
++        );
++
++        // 缓存关闭时子解析器也一起关闭
++        let off = compile_nameserver_policy_with(&policy, None, None, false);
++        assert!(!off[0].resolver.cache_enabled());
++    }
++
+     #[test]
+     fn server_parsing() {
+         assert_eq!(
+diff --git a/crates/vp-ffi/build.rs b/crates/vp-ffi/build.rs
+new file mode 100644
+index 0000000..227535d
+--- /dev/null
++++ b/crates/vp-ffi/build.rs
+@@ -0,0 +1,41 @@
++//! 把内核版本、构建提交与构建配置编进库，供宿主诊断报告展示。
++//!
++//! `Kernel version / commit / build / architecture` 是 issue #10 里明确要求的
++//! 诊断信息：只有版本号看不出打没打本地补丁队列，也无法定位是哪一次构建。
++fn main() {
++    println!("cargo:rerun-if-env-changed=VPCORE_BUILD_PROFILE");
++    println!("cargo:rerun-if-changed=../../.vpcore-commit");
++    println!("cargo:rustc-check-cfg=cfg(vpcore_commit_present)");
++
++    // 拉取内核源码时 write 的 pinned commit（tool/fetch_vpcore.sh）。
++    let commit = std::fs::read_to_string("../../.vpcore-commit")
++        .ok()
++        .map(|text| text.trim().to_string())
++        .filter(|text| !text.is_empty())
++        .or_else(|| {
++            std::process::Command::new("git")
++                .args(["rev-parse", "--short=12", "HEAD"])
++                .output()
++                .ok()
++                .filter(|out| out.status.success())
++                .and_then(|out| String::from_utf8(out.stdout).ok())
++                .map(|text| text.trim().to_string())
++                .filter(|text| !text.is_empty())
++        });
++    if let Some(commit) = commit {
++        println!("cargo:rustc-env=VPCORE_BUILD_COMMIT={commit}");
++        println!("cargo:rustc-cfg=vpcore_commit_present");
++    } else {
++        println!("cargo:rustc-env=VPCORE_BUILD_COMMIT=unknown");
++    }
++
++    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".into());
++    let build = match std::env::var("VPCORE_BUILD_PROFILE") {
++        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
++        _ => match profile.as_str() {
++            "release" => "release".into(),
++            other => other.to_string(),
++        },
++    };
++    println!("cargo:rustc-env=VPCORE_BUILD_PROFILE={build}");
++}
+diff --git a/crates/vp-ffi/src/android_jni.rs b/crates/vp-ffi/src/android_jni.rs
+index cd73083..8c03ff3 100644
+--- a/crates/vp-ffi/src/android_jni.rs
++++ b/crates/vp-ffi/src/android_jni.rs
+@@ -299,3 +299,19 @@ pub unsafe extern "C" fn Java_com_vpcore_VPCore_version(
+     unsafe { crate::vp_free_string(ver_ptr) };
+     res
+ }
++
++/// 内核构建信息 `version|commit|build`，供 Android 侧诊断报告展示。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn Java_com_vpcore_VPCore_buildInfo(
++    env: *mut JNIEnv,
++    _class: jclass,
++) -> jstring {
++    let info_ptr = unsafe { crate::vp_build_info() };
++    if info_ptr.is_null() {
++        return ptr::null_mut();
++    }
++    let new_string_fn = unsafe { (**env).v1_1.NewStringUTF };
++    let res = unsafe { new_string_fn(env, info_ptr) };
++    unsafe { crate::vp_free_string(info_ptr) };
++    res
++}
+diff --git a/crates/vp-ffi/src/lib.rs b/crates/vp-ffi/src/lib.rs
+index 8a4e495..15be361 100644
+--- a/crates/vp-ffi/src/lib.rs
++++ b/crates/vp-ffi/src/lib.rs
+@@ -10,7 +10,6 @@ use std::sync::atomic::Ordering;
+ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+-use tracing_subscriber::{EnvFilter, Registry, layer::SubscriberExt, reload, util::SubscriberInitExt};
+ use vp_app::App;
+ use vp_config::Format;
+ 
+@@ -39,7 +38,6 @@ struct CoreInstance {
+ 
+ static GLOBAL_CORE: Mutex<Option<CoreInstance>> = Mutex::new(None);
+ static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+-static LOGGER_FILTER: Mutex<Option<reload::Handle<EnvFilter, Registry>>> = Mutex::new(None);
+ 
+ fn set_last_error(err: impl Into<String>) {
+     let mut guard = LAST_ERROR.lock().unwrap();
+@@ -108,23 +106,13 @@ pub unsafe extern "C" fn vp_init_logger(log_level: *const c_char) -> c_int {
+         }
+     };
+ 
+-    let filter = EnvFilter::new(level_str);
+-    let mut current = LOGGER_FILTER.lock().unwrap();
+-    if let Some(handle) = current.as_ref() {
+-        return if handle.reload(filter).is_ok() { VP_OK } else { VP_ERR_RUNTIME };
+-    }
+-
+-    let (layer, handle) = reload::Layer::new(filter);
+-    if tracing_subscriber::registry()
+-        .with(layer)
+-        .with(tracing_subscriber::fmt::layer())
+-        .try_init()
+-        .is_ok()
+-    {
+-        *current = Some(handle);
++    // 统一走 vp-app 的 logger：宿主初始化与配置热重载共用同一份 reload handle，
++    // 否则两处各自持有一个过滤器会互相覆盖。
++    if vp_app::logger::set_log_level(&level_str) {
++        VP_OK
++    } else {
++        VP_ERR_RUNTIME
+     }
+-
+-    VP_OK
+ }
+ 
+ /// 校验配置文本语法与语义完整性
+@@ -437,6 +425,25 @@ pub unsafe extern "C" fn vp_version() -> *mut c_char {
+     CString::new(ver).unwrap().into_raw()
+ }
+ 
++/// 内核构建信息的静态片段：版本、构建提交、构建配置。
++///
++/// 诊断报告要能区分"上游 1.7.11"和"打了本地补丁队列的 1.7.11"，
++/// 只看版本号不够。架构由宿主侧取（Rust 侧只能看到自己的 target）。
++pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
++pub const BUILD_COMMIT: &str = env!("VPCORE_BUILD_COMMIT");
++pub const BUILD_PROFILE: &str = env!("VPCORE_BUILD_PROFILE");
++
++/// 获取内核构建信息（`version|commit|build` 一行）。
++///
++/// 返回值：堆分配的 C 字符串指针（由调用方使用 vp_free_string 释放）。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn vp_build_info() -> *mut c_char {
++    let info = format!("{BUILD_VERSION}|{BUILD_COMMIT}|{BUILD_PROFILE}");
++    CString::new(info)
++        .unwrap_or_else(|_| CString::new("unknown|unknown|unknown").unwrap())
++        .into_raw()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -453,6 +460,24 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn test_build_info() {
++        unsafe {
++            let ptr = vp_build_info();
++            assert!(!ptr.is_null());
++            let text = CStr::from_ptr(ptr).to_str().unwrap().to_string();
++            vp_free_string(ptr);
++            let parts: Vec<&str> = text.split('|').collect();
++            assert_eq!(parts.len(), 3, "build info 应为 version|commit|build: {text}");
++            assert_eq!(parts[0], env!("CARGO_PKG_VERSION"));
++            assert!(!parts[1].is_empty(), "构建提交不能为空");
++            assert!(
++                matches!(parts[2], "release" | "debug") || !parts[2].is_empty(),
++                "构建配置不能为空"
++            );
++        }
++    }
++
+     #[test]
+     fn test_validate_config_ffi() {
+         unsafe {
+diff --git a/crates/vp-router/src/lib.rs b/crates/vp-router/src/lib.rs
+index edfb3bb..324c66f 100644
+--- a/crates/vp-router/src/lib.rs
++++ b/crates/vp-router/src/lib.rs
+@@ -351,6 +351,25 @@ impl Router {
+         m.insert(key, (outbound, rule, Instant::now()));
+     }
+ 
++    /// 当前生效出口：按当前模式取 GLOBAL/PROXY 组的实际选中成员。
++    ///
++    /// 健康检查要知道"现在到底走哪个节点"，只看 `/proxies` 还得宿主自己去
++    /// 猜哪个组算主组。
++    pub fn effective_outbound_name(&self) -> Option<String> {
++        let name_of = |ob: &Arc<dyn Outbound>| -> Option<String> {
++            let name = ob.name().to_string();
++            self.groups
++                .get(&name)
++                .map(|g| g.selected_name().to_string())
++                .or(Some(name))
++        };
++        match self.mode {
++            Mode::Direct => Some(OUTBOUND_DIRECT.to_string()),
++            Mode::Global => name_of(&self.global_outbound),
++            Mode::Rule => self.fallback_proxy_outbound().and_then(|ob| name_of(&ob)),
++        }
++    }
++
+     /// 寻找默认的兜底代理策略出站（优先 PROXY 组，否则首个代理组，否则首个非内置出站）
+     pub fn fallback_proxy_outbound(&self) -> Option<Arc<dyn Outbound>> {
+         if let Some(ob) = self.outbounds.get(GROUP_PROXY) {
+diff --git a/crates/vp-tun/src/lib.rs b/crates/vp-tun/src/lib.rs
+index d96a200..e167b33 100644
+--- a/crates/vp-tun/src/lib.rs
++++ b/crates/vp-tun/src/lib.rs
+@@ -111,6 +111,9 @@ pub struct TunInbound {
+     resolver: Option<Arc<Resolver>>,
+     fake_ip_filter: Vec<String>,
+     ipv6: bool,
++    /// 热重载后 DNS 上游/hosts/过滤名单/ipv6 都要跟着换。存活期间一直读这份
++    /// 实时句柄，而不是启动时那份快照 —— 否则 DNS 设置热重载后 TUN 仍用旧值。
++    dns_handle: Option<Arc<vp_dns::DnsRuntimeHandle>>,
+     health: SharedTunHealth,
+ }
+ 
+@@ -123,6 +126,7 @@ impl TunInbound {
+             resolver: None,
+             fake_ip_filter: Vec::new(),
+             ipv6: false,
++            dns_handle: None,
+             health: new_tun_health(),
+         }
+     }
+@@ -156,9 +160,16 @@ impl TunInbound {
+             resolver: None,
+             fake_ip_filter: Vec::new(),
+             ipv6: false,
++            dns_handle: None,
+             health: new_tun_health(),
+         }
+     }
++
++    /// 绑定可热替换的 DNS 运行时句柄：DNS 热重载后数据面立即读到新配置。
++    pub fn with_dns_handle(mut self, handle: Arc<vp_dns::DnsRuntimeHandle>) -> Self {
++        self.dns_handle = Some(handle);
++        self
++    }
+ }
+ 
+ #[async_trait::async_trait]
+@@ -197,6 +208,7 @@ impl TunInbound {
+         };
+         let filter = Arc::new(self.fake_ip_filter.clone());
+         let ipv6 = self.ipv6;
++        let dns_handle = self.dns_handle.clone();
+         info!(
+             "TUN 已启动: {} mtu={} fakeip={}",
+             cfg.address, cfg.mtu, cfg.fake_ip_range
+@@ -206,7 +218,10 @@ impl TunInbound {
+         Ok(tokio::spawn(async move {
+             // 数据面异常退出必须留下可观测的痕迹：只打一条 warn 再无人知晓，
+             // 表现为"VPN 显示已连接但全部流量不通"。
+-            let outcome = run_with_device(cfg, tag, ctx, pool, resolver, filter, ipv6, dev).await;
++            let outcome = run_with_device(
++                cfg, tag, ctx, pool, resolver, filter, ipv6, dns_handle, dev,
++            )
++            .await;
+             match outcome {
+                 Ok(()) => health.lock().unwrap().mark_stopped(),
+                 Err(e) => {
+@@ -383,6 +398,42 @@ impl<D: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WatchedTun<D> {
+     }
+ }
+ 
++#[allow(clippy::too_many_arguments)]
++/// TUN DNS 应答用的实时配置来源：有热替换句柄时每次查询都读最新快照，
++/// 没有时退回启动时的固定快照（单测与旧路径）。
++#[derive(Clone)]
++enum LiveDns {
++    Handle(Arc<vp_dns::DnsRuntimeHandle>),
++    Fixed {
++        resolver: Arc<Resolver>,
++        filter: Arc<Vec<String>>,
++        ipv6: bool,
++    },
++}
++
++impl LiveDns {
++    /// (resolver, fake-ip 过滤名单, ipv6, Fake-IP 是否开启)
++    ///
++    /// 句柄快照里 `fake_ip` 为 None 就是用户关掉 Fake-IP：热重载 swap 之后
++    /// 数据面立刻按"不要虚拟 IP"处理，不必重建 TUN。
++    fn snapshot(&self, startup_fake_ip: bool) -> (Arc<Resolver>, Arc<Vec<String>>, bool, bool) {
++        match self {
++            LiveDns::Handle(handle) => {
++                let cfg = handle.snapshot();
++                (
++                    cfg.resolver,
++                    cfg.fake_ip_filter,
++                    cfg.ipv6,
++                    cfg.fake_ip.is_some(),
++                )
++            }
++            LiveDns::Fixed { resolver, filter, ipv6 } => {
++                (resolver.clone(), filter.clone(), *ipv6, startup_fake_ip)
++            }
++        }
++    }
++}
++
+ #[allow(clippy::too_many_arguments)]
+ async fn run_with_device<D>(
+     cfg: TunConfig,
+@@ -392,6 +443,7 @@ async fn run_with_device<D>(
+     resolver: Arc<Resolver>,
+     filter: Arc<Vec<String>>,
+     ipv6: bool,
++    dns_handle: Option<Arc<vp_dns::DnsRuntimeHandle>>,
+     dev: D,
+ ) -> Result<()>
+ where
+@@ -412,6 +464,10 @@ where
+     stack_cfg.with_tcp_config(tcp_cfg);
+     let (tx, mut failure) = tokio::sync::oneshot::channel();
+     let mut stack = IpStack::new(stack_cfg, WatchedTun { dev, failed: Some(tx) });
++    let live_dns = match dns_handle {
++        Some(handle) => LiveDns::Handle(handle),
++        None => LiveDns::Fixed { resolver, filter, ipv6 },
++    };
+ 
+     loop {
+         let stream = tokio::select! {
+@@ -424,11 +480,10 @@ where
+         let ctx = ctx.clone();
+         let tag = tag.clone();
+         let pool = pool.clone();
+-        let resolver = resolver.clone();
+-        let filter = filter.clone();
+         let dns = dns.clone();
++        let live_dns = live_dns.clone();
+         let dns_hijack = cfg.dns_hijack;
+-        let fake_ip_enabled = cfg.fake_ip_enabled;
++        let fake_ip_enabled = live_dns.snapshot(cfg.fake_ip_enabled).3;
+         tokio::spawn(async move {
+             match stream {
+                 IpStackStream::Tcp(tcp) => {
+@@ -453,7 +508,7 @@ where
+                     let dst_ip = udp.peer_addr().ip();
+                     let dst_port = udp.peer_addr().port();
+                     if dns_hijack && dst_port == 53 {
+-                        handle_dns(udp, dns, pool, resolver, filter, ipv6, fake_ip_enabled).await;
++                        handle_dns(udp, dns, pool, live_dns, fake_ip_enabled).await;
+                         return;
+                     }
+                     let fake_domain = fake_ip_enabled.then(|| pool.reverse(dst_ip)).flatten();
+@@ -759,9 +814,7 @@ async fn handle_dns(
+     udp: ipstack::IpStackUdpStream,
+     gate: Arc<DnsGate>,
+     pool: Arc<FakeIpPool>,
+-    resolver: Arc<Resolver>,
+-    filter: Arc<Vec<String>>,
+-    ipv6: bool,
++    live_dns: LiveDns,
+     fake_ip_enabled: bool,
+ ) {
+     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+@@ -781,11 +834,13 @@ async fn handle_dns(
+         // Bound queued and executing work before copying packets or spawning.
+         let Some(ticket) = gate.admit() else { continue };
+         let query = buf[..n].to_vec();
+-        let (pool, resolver, filter) = (pool.clone(), resolver.clone(), filter.clone());
++        let pool = pool.clone();
+         let (gate, tx) = (gate.clone(), tx.clone());
++        // 每条查询读一次实时快照：热重载后的上游/hosts/过滤名单/ipv6/Fake-IP 开关立刻生效。
++        let (resolver, filter, ipv6, live_fake_ip) = live_dns.snapshot(fake_ip_enabled);
+         tokio::spawn(async move {
+             let bytes = gate.answer(&query, ticket.deadline,
+-                build_dns_reply(&query, &pool, &resolver, &filter, ipv6, fake_ip_enabled)).await;
++                build_dns_reply(&query, &pool, &resolver, &filter, ipv6, live_fake_ip)).await;
+             let _ = tx.try_send(dns_gate::Reply { deadline: ticket.deadline, bytes, _ticket: ticket });
+         });
+     }
+@@ -981,6 +1036,48 @@ mod tests {
+         assert_eq!(tail, &expect[..], "PTR rdata 应含域名标签");
+     }
+ 
++    /// 实时 DNS 句柄：热重载 swap 之后，TUN 数据面的 DNS 应答立刻跟着换，
++    /// 不用重建 TUN。之前数据面把启动时的 resolver/filter/ipv6 克隆一份存死，
++    /// DNS 设置热重载后 TUN 仍按旧配置应答。
++    #[tokio::test]
++    async fn tun_dns_uses_live_handle_after_reload() {
++        let pool = Arc::new(FakeIpPool::new("198.18.0.0/16").unwrap());
++        let handle = Arc::new(vp_dns::DnsRuntimeHandle::new(
++            Arc::new(Resolver::new(vec![])),
++            Some(pool.clone()),
++            Vec::new(),
++            false,
++        ));
++        let live = LiveDns::Handle(handle.clone());
++
++        // 初始：Fake-IP 开、ipv6 关
++        let (_, _, ipv6, fake_ip) = live.snapshot(true);
++        assert!(!ipv6);
++        assert!(fake_ip, "句柄里有池 → Fake-IP 视为开启");
++
++        // 热重载把 Fake-IP 关掉（swap 成 None）+ ipv6 打开
++        handle.swap(
++            Arc::new(Resolver::new(vec![])),
++            None,
++            vec!["+.lan".into()],
++            true,
++        );
++        let (_, filter, ipv6, fake_ip) = live.snapshot(true);
++        assert!(ipv6, "ipv6 随快照更新");
++        assert!(!fake_ip, "池被清掉后数据面不得再按 Fake-IP 应答");
++        assert_eq!(filter.as_slice(), ["+.lan"], "过滤名单随快照更新");
++
++        // 没有句柄时仍用启动快照
++        let fixed = LiveDns::Fixed {
++            resolver: Arc::new(Resolver::new(vec![])),
++            filter: Arc::new(Vec::new()),
++            ipv6: false,
++        };
++        let (_, _, ipv6, fake_ip) = fixed.snapshot(true);
++        assert!(!ipv6);
++        assert!(fake_ip);
++    }
++
+     /// #08：数据面健康状态要如实反映异常退出，供宿主上报与恢复。
+     #[test]
+     fn tun_health_tracks_failures() {

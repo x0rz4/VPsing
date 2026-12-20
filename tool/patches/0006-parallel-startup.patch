@@ -1,0 +1,82 @@
+diff --git a/crates/vp-app/src/lib.rs b/crates/vp-app/src/lib.rs
+--- a/crates/vp-app/src/lib.rs
++++ b/crates/vp-app/src/lib.rs
+@@ -717,15 +717,16 @@
+             vp_transport::set_bind_interface_name(None);
+         }
+ 
+-        let geosite = load_geosite(&base_dir, cfg.geosite_url.as_deref()).await;
++        let (geosite, geoip, asn) = tokio::join!(
++            load_geosite(&base_dir, cfg.geosite_url.as_deref()),
++            load_geoip(&base_dir, cfg.geoip_url.as_deref()),
++            load_asn(&base_dir, cfg.asn_url.as_deref()),
++        );
+         if start_listeners {
+             if let Some(ref db) = geosite {
+                 vp_dns::set_global_geosite_db(Some(Arc::new(db.clone())));
+             }
+         }
+-        let t_geosite = t_start.elapsed();
+-        let geoip = load_geoip(&base_dir, cfg.geoip_url.as_deref()).await;
+-        let asn = load_asn(&base_dir, cfg.asn_url.as_deref()).await;
+         let t_geoip = t_start.elapsed();
+ 
+         // 全局统一 Fake-IP 池：供独立 dns.listen、TUN 数据面以及 redir/tproxy/mixed/socks5/udp 全入站共享反查
+@@ -854,10 +855,9 @@
+             })?
+         };
+         let t_rules = t_start.elapsed();
+-        tracing::debug!(
+-            "assemble 阶段耗时: geosite={:?}, geoip={:?}, dns={:?}, rules={:?}",
+-            t_geosite,
+-            t_geoip - t_geosite,
++        tracing::info!(
++            "assemble 阶段耗时: geo={:?}, dns={:?}, rules={:?}",
++            t_geoip,
+             t_dns - t_geoip,
+             t_rules - t_dns
+         );
+@@ -2220,7 +2220,8 @@
+     base_dir: &Path,
+ ) -> Result<HashMap<String, (vp_rule::provider::Behavior, Vec<u8>)>> {
+     let mut out = HashMap::new();
+-    for (name, p) in &cfg.rule_providers {
++    let started = std::time::Instant::now();
++    let mut loads = cfg.rule_providers.iter().map(|(name, p)| async move {
+         let behavior = p
+             .behavior
+             .as_deref()
+@@ -2278,8 +2279,31 @@
+                 .map_err(|e| Error::Config(format!("rule-provider {name:?} 读取失败: {e}")))?
+         };
+ 
+-        out.insert(name.clone(), (behavior, bytes));
+-    }
++        Ok::<_, Error>((name.clone(), (behavior, bytes)))
++    });
++    // Bound memory and network concurrency. Never race writers to the same path.
++    let mut paths = std::collections::HashSet::new();
++    let independent = cfg.rule_providers.iter().all(|(name, p)| {
++        paths.insert(p.path.as_ref().map(|path| base_dir.join(path))
++            .unwrap_or_else(|| base_dir.join(".cache").join(format!("{name}.txt"))))
++    });
++    while let Some(first) = loads.next() {
++        if independent {
++            if let Some(second) = loads.next() {
++                if let Some(third) = loads.next() {
++                    let (a, b, c) = tokio::join!(first, second, third);
++                    out.extend([a?, b?, c?]);
++                    continue;
++                }
++                let (a, b) = tokio::join!(first, second);
++                out.extend([a?, b?]);
++                continue;
++            }
++        }
++        let (name, value) = first.await?;
++        out.insert(name, value);
++    }
++    info!("rule-provider count={} elapsed={:?}", out.len(), started.elapsed());
+     Ok(out)
+ }
+ 

@@ -1,0 +1,2626 @@
+diff --git a/crates/vp-app/src/api/configs.rs b/crates/vp-app/src/api/configs.rs
+index 62d2450..0103ac5 100644
+--- a/crates/vp-app/src/api/configs.rs
++++ b/crates/vp-app/src/api/configs.rs
+@@ -215,6 +215,7 @@ pub(crate) async fn handle_rules_get(
+ }
+
+ pub(crate) async fn handle_dns_flush(stream: &mut tokio::net::TcpStream, st: &ApiState) {
++    vp_tun::clear_dns_fail_cache();
+     st.dns_handle.resolver().flush_cache();
+     // DNS 结论变了，靠嗅探缓存兜底的旧域名也不能再用
+     vp_core::sniff::sniff_cache_clear();
+@@ -223,6 +224,7 @@ pub(crate) async fn handle_dns_flush(stream: &mut tokio::net::TcpStream, st: &Ap
+
+ pub(crate) async fn handle_fakeip_flush(stream: &mut tokio::net::TcpStream, st: &ApiState) {
+     vp_dns::flush_global_fake_ip_pool();
++    vp_tun::clear_dns_fail_cache();
+     st.dns_handle.resolver().flush_cache();
+     vp_core::sniff::sniff_cache_clear();
+     reply(stream, 204, "No Content", &json!({})).await;
+diff --git a/crates/vp-app/src/api/metrics.rs b/crates/vp-app/src/api/metrics.rs
+index 647801a..1c42fce 100644
+--- a/crates/vp-app/src/api/metrics.rs
++++ b/crates/vp-app/src/api/metrics.rs
+@@ -62,6 +62,63 @@ pub(crate) async fn handle_metrics(stream: &mut tokio::net::TcpStream, st: &ApiS
+         pool.pool_misses
+     ));
+
++    // 连接资源预算（#09）：TCP/UDP/DNS 共享的内存额度与超限拒绝计数
++    let budget = vp_common::budget::snapshot();
++    out.push_str("# HELP vpcore_budget_used_bytes Connection memory budget in use\n");
++    out.push_str("# TYPE vpcore_budget_used_bytes gauge\n");
++    out.push_str(&format!("vpcore_budget_used_bytes {}\n\n", budget.used_bytes));
++
++    out.push_str("# HELP vpcore_budget_total_bytes Connection memory budget limit (0 = unlimited)\n");
++    out.push_str("# TYPE vpcore_budget_total_bytes gauge\n");
++    out.push_str(&format!("vpcore_budget_total_bytes {}\n\n", budget.total_bytes));
++
++    out.push_str("# HELP vpcore_budget_bytes Connection memory budget in use by kind\n");
++    out.push_str("# TYPE vpcore_budget_bytes gauge\n");
++    out.push_str(&format!("vpcore_budget_bytes{{kind=\"tcp\"}} {}\n", budget.tcp_bytes));
++    out.push_str(&format!("vpcore_budget_bytes{{kind=\"udp\"}} {}\n", budget.udp_bytes));
++    out.push_str(&format!("vpcore_budget_bytes{{kind=\"dns\"}} {}\n\n", budget.dns_bytes));
++
++    out.push_str("# HELP vpcore_budget_rejected_total Requests rejected by connection memory budget\n");
++    out.push_str("# TYPE vpcore_budget_rejected_total counter\n");
++    out.push_str(&format!("vpcore_budget_rejected_total {}\n\n", budget.rejected));
++
++    // UDP 数据报接收缓冲池（#08）
++    let udp_pool = vp_common::udp_pool_stats();
++    out.push_str("# HELP vpcore_udp_bufpool_active_buffers UDP datagram buffers currently in use\n");
++    out.push_str("# TYPE vpcore_udp_bufpool_active_buffers gauge\n");
++    out.push_str(&format!("vpcore_udp_bufpool_active_buffers {}\n\n", udp_pool.active));
++
++    out.push_str("# HELP vpcore_udp_bufpool_hits_total UDP datagram buffer pool hits\n");
++    out.push_str("# TYPE vpcore_udp_bufpool_hits_total counter\n");
++    out.push_str(&format!("vpcore_udp_bufpool_hits_total {}\n\n", udp_pool.hits));
++
++    out.push_str("# HELP vpcore_udp_bufpool_misses_total UDP datagram buffer pool misses\n");
++    out.push_str("# TYPE vpcore_udp_bufpool_misses_total counter\n");
++    out.push_str(&format!("vpcore_udp_bufpool_misses_total {}\n\n", udp_pool.misses));
++
++    // DNS 查询并发与合并（#14）
++    let dns = vp_tun::dns_metrics();
++    out.push_str(&format!("vpcore_dns_rejected_total {}\n", dns.rejected));
++    out.push_str("# HELP vpcore_dns_queries_total DNS queries handled by the TUN hijack\n");
++    out.push_str("# TYPE vpcore_dns_queries_total counter\n");
++    out.push_str(&format!("vpcore_dns_queries_total {}\n\n", dns.queries));
++
++    out.push_str("# HELP vpcore_dns_inflight DNS queries currently occupying a concurrency slot\n");
++    out.push_str("# TYPE vpcore_dns_inflight gauge\n");
++    out.push_str(&format!("vpcore_dns_inflight {}\n\n", dns.inflight));
++
++    out.push_str("# HELP vpcore_dns_coalesced_total DNS queries merged onto an in-flight lookup\n");
++    out.push_str("# TYPE vpcore_dns_coalesced_total counter\n");
++    out.push_str(&format!("vpcore_dns_coalesced_total {}\n\n", dns.coalesced));
++
++    out.push_str("# HELP vpcore_dns_timeouts_total DNS queries that timed out\n");
++    out.push_str("# TYPE vpcore_dns_timeouts_total counter\n");
++    out.push_str(&format!("vpcore_dns_timeouts_total {}\n\n", dns.timeouts));
++
++    out.push_str("# HELP vpcore_dns_fail_cache_hits_total DNS queries served from the short failure cache\n");
++    out.push_str("# TYPE vpcore_dns_fail_cache_hits_total counter\n");
++    out.push_str(&format!("vpcore_dns_fail_cache_hits_total {}\n\n", dns.fail_cache_hits));
++
+     let users = st.user_manager.all_users();
+     if !users.is_empty() {
+         out.push_str("# HELP vpcore_user_upload_bytes_total Uploaded bytes by user\n");
+diff --git a/crates/vp-app/src/api/proxies.rs b/crates/vp-app/src/api/proxies.rs
+index 4f8aa8d..30f2c83 100644
+--- a/crates/vp-app/src/api/proxies.rs
++++ b/crates/vp-app/src/api/proxies.rs
+@@ -148,7 +148,13 @@ pub(crate) async fn handle_group_delay(
+     if let Some(g) = router.get_group(name) {
+         let members = g.member_names().to_vec();
+         let mut set = tokio::task::JoinSet::new();
++        let mut results = serde_json::Map::new();
+         for member_arc in members {
++            if set.len() >= vp_router::group::PROBE_WORKERS {
++                if let Some(Ok((name, delay))) = set.join_next().await {
++                    results.insert(name, json!(delay));
++                }
++            }
+             let g_clone = g.clone();
+             let member = member_arc.to_string();
+             let url_clone = url_opt.clone();
+@@ -161,7 +167,6 @@ pub(crate) async fn handle_group_delay(
+                 (member, delay)
+             });
+         }
+-        let mut results = serde_json::Map::new();
+         while let Some(res) = set.join_next().await {
+             if let Ok((m, delay)) = res {
+                 results.insert(m, json!(delay));
+@@ -243,26 +248,50 @@ pub(crate) async fn handle_batch_delay(
+         .unwrap_or(5000);
+     let timeout = std::time::Duration::from_millis(timeout_ms);
+
++    // 批量测速的并发是有限度的：一次全节点测速不再对每个节点各开一条探活
++    // （几百节点会瞬间打满 socket 与 CPU），改为固定工作池；单节点超时预算不变。
++    const BATCH_WORKERS: usize = vp_router::group::PROBE_WORKERS;
++    let queue = std::sync::Arc::new(std::sync::Mutex::new(names.into_iter()));
++    let worker_count = BATCH_WORKERS.min(
++        queue
++            .lock()
++            .map(|q| q.len())
++            .unwrap_or(0),
++    );
+     let mut set = tokio::task::JoinSet::new();
+-    for name in names {
++    for _ in 0..worker_count {
++        let queue = queue.clone();
+         let r_clone = std::sync::Arc::clone(router);
+         let u_clone = url.clone();
+         set.spawn(async move {
+-            let res = r_clone
+-                .url_test_node_with_timeout(&name, &u_clone, timeout)
+-                .await;
+-            (name, res)
++            let mut out = Vec::new();
++            loop {
++                let next = {
++                    let mut q = queue.lock().unwrap();
++                    q.next()
++                };
++                let Some(name) = next else { break };
++                let res = r_clone
++                    .url_test_node_with_timeout(&name, &u_clone, timeout)
++                    .await;
++                out.push((name, res));
++            }
++            out
+         });
+     }
+-    let mut results = serde_json::Map::new();
++    let mut collected: Vec<(String, std::result::Result<u32, vp_common::Error>)> = Vec::new();
+     while let Some(res) = set.join_next().await {
+-        if let Ok((name, res)) = res {
+-            let entry = match res {
+-                Ok(ms) => json!({ "delay": ms }),
+-                Err(e) => json!({ "delay": 0, "error": e.to_string() }),
+-            };
+-            results.insert(name, entry);
++        if let Ok(items) = res {
++            collected.extend(items);
+         }
+     }
++    let mut results = serde_json::Map::new();
++    for (name, res) in collected {
++        let entry = match res {
++            Ok(ms) => json!({ "delay": ms }),
++            Err(e) => json!({ "delay": 0, "error": e.to_string() }),
++        };
++        results.insert(name, entry);
++    }
+     reply(stream, 200, "OK", &json!({ "results": results })).await;
+ }
+diff --git a/crates/vp-app/src/lib.rs b/crates/vp-app/src/lib.rs
+index 40a3069..ebf6e89 100644
+--- a/crates/vp-app/src/lib.rs
++++ b/crates/vp-app/src/lib.rs
+@@ -19,15 +19,29 @@ use vp_protocol::{InboundKind, OutboundDeps, build_inbound_with_gate, build_outb
+ use vp_router::{Router as InnerRouter, RouterSpec, group_spec};
+ use vp_rule::{CompileEnv, geosite::GeoSiteDb};
+
++type StartRefresh = Box<dyn FnOnce(std::sync::Weak<RouterHandle>) -> tokio::task::JoinHandle<()> + Send>;
++
+ /// 热替换路由句柄：入站持有它，重载时替换内部 Router
+ pub struct RouterHandle {
+     inner: RwLock<Arc<InnerRouter>>,
++    staged: std::sync::Mutex<Option<StartRefresh>>,
++    refresh: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
++}
++
++impl Drop for RouterHandle {
++    fn drop(&mut self) {
++        if let Some(task) = self.refresh.get_mut().take() {
++            task.abort();
++        }
++    }
+ }
+
+ impl RouterHandle {
+     pub fn new(router: Arc<InnerRouter>) -> Self {
+         RouterHandle {
+             inner: RwLock::new(router),
++            staged: Default::default(),
++            refresh: Default::default(),
+         }
+     }
+
+@@ -45,6 +59,11 @@ impl RouterHandle {
+     }
+ }
+
++/// 网络变化 / DNS 刷新时清掉短期失败缓存（#14）：切网后不能再沿用旧网络的失败结论。
++pub fn clear_dns_failure_cache() {
++    vp_tun::clear_dns_fail_cache();
++}
++
+ #[async_trait]
+ impl Router for RouterHandle {
+     async fn pick(&self, sess: &Session) -> Resolution {
+@@ -676,6 +695,11 @@ pub(crate) fn diff_restart_required_fields(
+     new_cfg: &vp_config::Config,
+ ) -> Vec<String> {
+     let mut fields = Vec::new();
++    if old_cfg.resource_limits.memory_bytes != new_cfg.resource_limits.memory_bytes
++        || old_cfg.resource_limits.dns_concurrency != new_cfg.resource_limits.dns_concurrency
++    {
++        fields.push("resource-limits".into());
++    }
+     if old_cfg.mixed_port != new_cfg.mixed_port {
+         fields.push("mixed-port".into());
+     }
+@@ -783,9 +807,21 @@ pub(crate) async fn commit_reload(
+         (*new_dns_snap.fake_ip_filter).clone(),
+         new_dns_snap.ipv6,
+     );
++    vp_tun::clear_dns_fail_cache();
+     vp_transport::set_global_node_resolver(new_dns_snap.resolver.clone(), new_dns_snap.ipv6);
+     vp_transport::tls::set_global_resolver(new_dns_snap.resolver);
+-    target.router.swap(new_app.router.current());
++    {
++        // An old batch must never publish its rules into the reloaded router.
++        let mut active = target.router.refresh.lock().await;
++        if let Some(task) = active.take() {
++            task.abort();
++            let _ = task.await;
++        }
++        target.router.swap(new_app.router.current());
++        if let Some(start) = new_app.router.staged.lock().unwrap().take() {
++            *active = Some(start(Arc::downgrade(target.router)));
++        }
++    }
+     // 规则集/配置变了，之前嗅探缓存的域名可能已指向别的出站
+     vp_core::sniff::sniff_cache_clear();
+
+@@ -1138,54 +1174,46 @@ impl App {
+             max_connections: cfg.resource_limits.max_connections,
+             max_connections_per_inbound: cfg.resource_limits.max_connections_per_inbound,
+         });
++        if start_listeners {
++            let bytes = cfg.resource_limits.memory_bytes.unwrap_or(0);
++            vp_common::budget::configure(bytes);
++            vp_common::budget::configure_share(vp_common::ResourceKind::Dns, bytes / 8);
++            vp_tun::set_dns_concurrency(cfg.resource_limits.dns_concurrency.unwrap_or(64) as usize);
++        }
+         let conns = Arc::new(ConnTable::new());
+         let user_manager = Arc::new(vp_core::UserManager::new());
+
+         // 规则提供者定时后台更新任务（#11）：抓取与编译解耦。
+         // 各 provider 只负责按自身上报间隔抓取并投递结果，由单个协调任务在短窗口内
+         // 合并成一批：只解析变化的规则集、只编译一次、全部成功后一次替换路由。
+-        if start_listeners {
+-            let providers_state: ProviderState = Arc::new(RwLock::new(providers.clone()));
+-            let (ev_tx, mut ev_rx) =
+-                tokio::sync::mpsc::unbounded_channel::<ProviderRefreshEvent>();
+-            spawn_provider_fetchers(cfg.clone(), &providers, &base_dir, ev_tx);
+-            let router_handle = router_handle.clone();
+-            let providers_state = providers_state.clone();
++        if providers.values().any(|p| p.interval > 0) {
++            let sources = cfg.rule_providers.clone();
++            let providers_state: ProviderState = Arc::new(RwLock::new(providers));
+             let rules_spec = cfg.rules.clone();
+             let sub_rules = cfg.sub_rules.clone();
+             let known = known.clone();
+             let geosite = geosite.clone();
+             let geoip = geoip.clone();
+             let asn = asn.clone();
+-            tokio::spawn(async move {
+-                // 同一时段的多份更新合并窗口：等首批结果后最多再等这么久
+-                const COALESCE: std::time::Duration = std::time::Duration::from_millis(200);
+-                while let Some(first) = ev_rx.recv().await {
+-                    let mut batch = vec![first];
+-                    loop {
+-                        match tokio::time::timeout(COALESCE, ev_rx.recv()).await {
+-                            Ok(Some(ev)) => batch.push(ev),
+-                            Ok(None) => break,
+-                            Err(_) => break,
+-                        }
++            let start: StartRefresh = Box::new(move |weak| {
++                let (tx, mut rx) = tokio::sync::mpsc::channel(3);
++                spawn_provider_fetchers(&sources, &providers_state, tx);
++                tokio::spawn(async move {
++                    while let Some(first) = rx.recv().await {
++                        let batch = collect_refreshes(first, &mut rx).await;
++                        let Some(router) = weak.upgrade() else { break };
++                        apply_provider_batch(
++                            batch, &providers_state, &router, &rules_spec, &sub_rules,
++                            &known, &geosite, &geoip, &asn,
++                        ).await;
+                     }
+-                    apply_provider_batch(
+-                        &batch,
+-                        &providers_state,
+-                        &router_handle,
+-                        &rules_spec,
+-                        &sub_rules,
+-                        &known,
+-                        &geosite,
+-                        &geoip,
+-                        &asn,
+-                    )
+-                    .await;
+-                    if ev_rx.is_closed() {
+-                        break;
+-                    }
+-                }
++                })
+             });
++            if start_listeners {
++                *router_handle.refresh.lock().await = Some(start(Arc::downgrade(&router_handle)));
++            } else {
++                *router_handle.staged.lock().unwrap() = Some(start);
++            }
+         }
+
+         // 入站
+@@ -1550,22 +1578,38 @@ impl App {
+             .or_else(|| groups.values().next().map(|g| g.test_url()))
+             .unwrap_or("http://www.gstatic.com/generate_204");
+
++        // 并发受限的探测工作池：节点数再多也只是固定 32 路并发，
++        // 单节点超时不变（#测速并发与超时优化）
++        const TEST_WORKERS: usize = vp_router::group::PROBE_WORKERS;
++        let queue = Arc::new(std::sync::Mutex::new(targets.into_iter()));
+         let mut set = tokio::task::JoinSet::new();
+-        for target in targets {
++        for _ in 0..TEST_WORKERS.min(queue.lock().map(|q| q.len()).unwrap_or(0)) {
++            let queue = queue.clone();
+             let r_clone = router.clone();
+             let url = test_url.to_string();
+             set.spawn(async move {
+-                let res = r_clone
+-                    .url_test_node_with_timeout(&target, &url, timeout_dur)
+-                    .await;
+-                (target, res.ok())
++                let mut out = Vec::new();
++                loop {
++                    let next = {
++                        let mut q = queue.lock().unwrap();
++                        q.next()
++                    };
++                    let Some(target) = next else { break };
++                    let res = r_clone
++                        .url_test_node_with_timeout(&target, &url, timeout_dur)
++                        .await;
++                    out.push((target, res.ok()));
++                }
++                out
+             });
+         }
+
+         let mut results = std::collections::BTreeMap::new();
+         while let Some(res) = set.join_next().await {
+-            if let Ok((target, delay)) = res {
+-                results.insert(target, delay);
++            if let Ok(items) = res {
++                for (target, delay) in items {
++                    results.insert(target, delay);
++                }
+             }
+         }
+         results
+@@ -2411,20 +2455,28 @@ fn public_rule_cdn(url: &str) -> Option<String> {
+     Some(format!("https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"))
+ }
+
+-fn fetch_rule_source(url: &str, ua: &str, behavior: vp_rule::provider::Behavior)
+-    -> std::result::Result<Vec<u8>, String>
++type ParsedSource = (vp_rule::provider::RuleSet, Vec<u8>);
++
++fn fetch_rule_source(url: &str, ua: &str, behavior: vp_rule::provider::Behavior,
++    previous: Option<&ProviderEntry>)
++    -> std::result::Result<ParsedSource, String>
+ {
+-    if let Some(cdn) = public_rule_cdn(url) {
+-        if let Ok(bytes) = fetch_binary_with_timeout(&cdn, ua, 5) {
+-            let first = bytes.iter().find(|byte| !byte.is_ascii_whitespace());
+-            if first.is_some_and(|byte| *byte != b'<')
+-                && vp_rule::provider::load_payload_bytes(&bytes, behavior, None).is_ok()
+-            {
+-                return Ok(bytes);
+-            }
++    let parse = |bytes: Vec<u8>| {
++        if !bytes.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b != b'<') {
++            return Err("empty or HTML rule source".to_owned());
++        }
++        if let Some(old) = previous.filter(|entry| entry.bytes.as_slice() == bytes.as_slice()) {
++            return Ok((old.set.clone(), bytes));
+         }
++        let set = vp_rule::provider::RuleSet::parse(&bytes, behavior, None)?;
++        Ok((set, bytes))
++    };
++    if let Some(cdn) = public_rule_cdn(url)
++        && let Ok(source) = fetch_binary_with_timeout(&cdn, ua, 5).and_then(parse)
++    {
++        return Ok(source);
+     }
+-    fetch_remote_binary(url, ua)
++    fetch_remote_binary(url, ua).and_then(parse)
+ }
+
+ #[test]
+@@ -2534,27 +2586,46 @@ struct ProviderRefreshEvent {
+     fetched: std::result::Result<(vp_rule::provider::RuleSet, Vec<u8>), String>,
+ }
+
+-/// 每个远程 provider 一个轻量抓取任务：只做下载 + 解析，不做编译。
++// A fixed deadline and event count also bound a stream of repeated names.
++// A single large provider is still accepted, but ends the batch immediately.
++async fn collect_refreshes(
++    first: ProviderRefreshEvent,
++    rx: &mut tokio::sync::mpsc::Receiver<ProviderRefreshEvent>,
++) -> Vec<ProviderRefreshEvent> {
++    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
++    let mut batch = HashMap::new();
++    let mut bytes = 0usize;
++    let mut event = first;
++    for index in 0..16 {
++        bytes += event.fetched.as_ref().map_or(0, |(_, b)| b.len());
++        if event.fetched.is_ok() || !batch.contains_key(&event.name) {
++            batch.insert(event.name.clone(), event);
++        }
++        if index == 15 || bytes >= 16 << 20 || batch.len() >= 8 || tokio::time::Instant::now() >= deadline { break; }
++        let Ok(Some(next)) = tokio::time::timeout_at(deadline, rx.recv()).await else { break };
++        event = next;
++    }
++    batch.into_values().collect()
++}
++
+ fn spawn_provider_fetchers(
+-    cfg: vp_config::Config,
+-    loaded: &HashMap<String, ProviderEntry>,
+-    base_dir: &Path,
+-    tx: tokio::sync::mpsc::UnboundedSender<ProviderRefreshEvent>,
++    sources: &HashMap<String, vp_config::RuleProviderCfg>,
++    loaded: &ProviderState,
++    tx: tokio::sync::mpsc::Sender<ProviderRefreshEvent>,
+ ) {
+-    for (name, p) in &cfg.rule_providers {
++    for (name, p) in sources {
+         let Some(ref url) = p.url else { continue };
+-        let Some(entry) = loaded.get(name) else { continue };
++        let Some(entry) = loaded.read().unwrap().get(name).cloned() else { continue };
+         if entry.interval == 0 {
+             continue;
+         }
+         let behavior = entry.set.behavior;
+         let name = name.clone();
+         let url = url.clone();
+-        let cache_path = entry.cache_path.clone();
+         let interval = entry.interval;
+         let age = entry.age_secs;
++        let loaded = loaded.clone();
+         let tx = tx.clone();
+-        let _ = base_dir;
+         tokio::spawn(async move {
+             // 沿用配置的刷新周期，跨重连保留剩余时间（错峰启动）
+             let delay = std::time::Duration::from_secs(interval.saturating_sub(age).max(1));
+@@ -2564,33 +2635,19 @@ fn spawn_provider_fetchers(
+             );
+             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+             loop {
+-                ticker.tick().await;
++                tokio::select! {
++                    _ = tx.closed() => break,
++                    _ = ticker.tick() => {}
++                }
++                let Ok(slot) = tx.reserve().await else { break };
+                 let u = url.clone();
++                let previous = loaded.read().unwrap().get(&name).cloned();
+                 let res = tokio::task::spawn_blocking(move || {
+-                    fetch_rule_source(&u, crate::consts::USER_AGENT_RULE_PROVIDER, behavior)
++                    fetch_rule_source(&u, crate::consts::USER_AGENT_RULE_PROVIDER, behavior, previous.as_ref())
+                 })
+                 .await;
+-                let fetched = match res {
+-                    Ok(Ok(bytes)) => {
+-                        // 先解析一次；校验通过才上报（解析结果直接复用，不再重复解析）
+-                        match vp_rule::provider::RuleSet::parse(&bytes, behavior, None) {
+-                            Ok(set) => Ok((set, bytes)),
+-                            Err(e) => Err(format!("内容校验未通过: {e}")),
+-                        }
+-                    }
+-                    Ok(Err(e)) => Err(e),
+-                    Err(e) => Err(format!("任务异常: {e}")),
+-                };
+-                let _ = &cache_path;
+-                if tx
+-                    .send(ProviderRefreshEvent {
+-                        name: name.clone(),
+-                        fetched,
+-                    })
+-                    .is_err()
+-                {
+-                    break;
+-                }
++                let fetched = res.unwrap_or_else(|e| Err(format!("任务异常: {e}")));
++                slot.send(ProviderRefreshEvent { name: name.clone(), fetched });
+             }
+         });
+     }
+@@ -2642,7 +2699,7 @@ async fn compile_with_providers(
+ /// 合并窗口内的一批刷新结果：全部校验与编译成功后才一次替换路由（#11）。
+ #[allow(clippy::too_many_arguments)]
+ async fn apply_provider_batch(
+-    batch: &[ProviderRefreshEvent],
++    batch: Vec<ProviderRefreshEvent>,
+     providers_state: &ProviderState,
+     router_handle: &Arc<RouterHandle>,
+     rules_spec: &[String],
+@@ -2655,7 +2712,7 @@ async fn apply_provider_batch(
+     // 1. 收集真正变化的条目；相同内容只刷新缓存文件时间（保留 TTL 语义）
+     let mut changed: Vec<(String, vp_rule::provider::RuleSet, Vec<u8>, PathBuf)> = Vec::new();
+     for ev in batch {
+-        let fetched = match &ev.fetched {
++        let fetched = match ev.fetched {
+             Ok(v) => v,
+             Err(e) => {
+                 warn!("rule-provider {} 定时拉取失败，沿用旧规则: {e}", ev.name);
+@@ -2679,7 +2736,7 @@ async fn apply_provider_batch(
+             }
+             continue;
+         }
+-        changed.push((ev.name.clone(), set.clone(), bytes.clone(), cache_path));
++        changed.push((ev.name, set, bytes, cache_path));
+     }
+     if changed.is_empty() {
+         return;
+@@ -2812,7 +2869,10 @@ async fn load_providers(
+
+         // 1. 读缓存并一次性解析：命中即直接复用解析结果，不再走第二遍解析（#10）
+         if p.url.is_some() {
+-            if let Some((set, raw)) = read_rule_cache(&cache_path, behavior) {
++            let path = cache_path.clone();
++            let cached = tokio::task::spawn_blocking(move || read_rule_cache(&path, behavior))
++                .await.map_err(|err| Error::Config(format!("rule cache task: {err}")))?;
++            if let Some((set, raw)) = cached {
+                 RULE_CACHE_HITS.fetch_add(1, Relaxed);
+                 return Ok((name.clone(), entry_for(set, raw)));
+             }
+@@ -2825,27 +2885,22 @@ async fn load_providers(
+             RULE_FETCHES.fetch_add(1, Relaxed);
+             let u = url.clone();
+             let res = tokio::task::spawn_blocking(move || {
+-                fetch_rule_source(&u, "vpcore/rule-provider", behavior)
++                fetch_rule_source(&u, "vpcore/rule-provider", behavior, None)
+             })
+             .await
+             .map_err(|e| Error::Config(format!("拉取任务失败: {e}")))?;
+             match res {
+-                Ok(t) => match vp_rule::provider::RuleSet::parse(&t, behavior, None) {
+-                    Ok(set) => {
+-                        if let Some(parent) = cache_path.parent() {
+-                            let _ = std::fs::create_dir_all(parent);
+-                        }
+-                        let pending = cache_path.with_extension("rules.pending");
+-                        if std::fs::write(&pending, &t).is_ok() {
+-                            let _ = std::fs::rename(&pending, &cache_path);
+-                        }
+-                        info!("rule-provider {name:?} 在线拉取成功并已写入缓存");
+-                        (set, t)
++                Ok((set, t)) => {
++                    if let Some(parent) = cache_path.parent() {
++                        let _ = std::fs::create_dir_all(parent);
++                    }
++                    let pending = cache_path.with_extension("rules.pending");
++                    if std::fs::write(&pending, &t).is_err()
++                        || std::fs::rename(&pending, &cache_path).is_err() {
++                        warn!("rule-provider {name:?} cache write failed");
+                     }
+-                    Err(e) => return Err(Error::Config(format!(
+-                        "rule-provider {name:?} 在线拉取内容校验未通过: {e}"
+-                    ))),
+-                },
++                    (set, t)
++                }
+                 Err(e) => {
+                     // A keyed cache reaching this branch already failed validation.
+                     if !is_source_cache(&cache_path) && cache_path.exists() {
+@@ -2872,11 +2927,13 @@ async fn load_providers(
+             }
+         } else {
+             // 本地文件读取：解析一次，之后编译 / 刷新都共享这个不可变对象
+-            let raw = std::fs::read(&cache_path)
+-                .map_err(|e| Error::Config(format!("rule-provider {name:?} 读取失败: {e}")))?;
+-            let set = vp_rule::provider::RuleSet::parse_lenient(&raw, behavior)
+-                .map_err(|e| Error::Config(format!("rule-provider {name:?} 解析失败: {e}")))?;
+-            (set, raw)
++            let path = cache_path.clone();
++            tokio::task::spawn_blocking(move || {
++                let raw = std::fs::read(path).map_err(|err| err.to_string())?;
++                let set = vp_rule::provider::RuleSet::parse_lenient(&raw, behavior)?;
++                Ok::<_, String>((set, raw))
++            }).await.map_err(|err| Error::Config(format!("rule file task: {err}")))?
++              .map_err(|err| Error::Config(format!("rule-provider {name:?}: {err}")))?
+         };
+
+         Ok::<_, Error>((name.clone(), entry_for(set, raw)))
+@@ -2920,9 +2977,10 @@ fn fetch_binary_with_timeout(url: &str, ua: &str, seconds: u64) -> std::result::
+     let mut bytes = Vec::new();
+     use std::io::Read;
+     resp.into_reader()
+-        .take(128 << 20)
++        .take((128 << 20) + 1)
+         .read_to_end(&mut bytes)
+         .map_err(|e| format!("{e}"))?;
++    if bytes.len() > 128 << 20 { return Err("remote binary too large".into()); }
+     Ok(bytes)
+ }
+
+@@ -3049,6 +3107,25 @@ async fn load_asn(base_dir: &Path, url: Option<&str>) -> Option<vp_rule::asn::As
+     None
+ }
+
+-#[cfg(test)]
+ #[cfg(test)]
+ mod tests;
++
++#[tokio::test]
++async fn refresh_dedup_preserves_next_batch_and_last_success() {
++    use vp_rule::provider::{Behavior, RuleSet};
++    let event = |i: u8| ProviderRefreshEvent {
++        name: "test".into(),
++        fetched: if i % 2 == 0 {
++            Ok((RuleSet::parse_lenient(b"payload:\n  - example.com\n", Behavior::Domain).unwrap(), vec![i]))
++        } else {
++            Err("failed".into())
++        },
++    };
++    let (tx, mut rx) = tokio::sync::mpsc::channel(20);
++    for i in 1..=16 { tx.try_send(event(i)).unwrap(); }
++    drop(tx);
++    let batch = collect_refreshes(event(0), &mut rx).await;
++    assert_eq!(batch.len(), 1);
++    assert_eq!(batch[0].fetched.as_ref().unwrap().1, [14]);
++    assert_eq!(rx.recv().await.unwrap().fetched.unwrap().1, [16]);
++}
+diff --git a/crates/vp-app/src/tests.rs b/crates/vp-app/src/tests.rs
+index a5a4815..10003c6 100644
+--- a/crates/vp-app/src/tests.rs
++++ b/crates/vp-app/src/tests.rs
+@@ -705,6 +705,13 @@ rules:
+         "定时更新后 youtube.com 应命中 RULE-SET"
+     );
+
++    // Removing a source must stop its old fetch loop as well as changing the router.
++    app.reload_with_text("mode: rule\nrules: [ 'MATCH,DIRECT' ]\n").await.unwrap();
++    let count = call_count.load(std::sync::atomic::Ordering::SeqCst);
++    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
++    assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), count);
++    assert_eq!(app.router.current().pick(&sess2).await.outbound.name(), "DIRECT");
++
+     let _ = tokio::fs::remove_file(&cache_file).await;
+ }
+
+diff --git a/crates/vp-common/src/budget.rs b/crates/vp-common/src/budget.rs
+new file mode 100644
+index 0000000..e9881fa
+--- /dev/null
++++ b/crates/vp-common/src/budget.rs
+@@ -0,0 +1,351 @@
++//! 统一连接资源预算：TCP / UDP / DNS 共享一份内存与任务配额。
++//!
++//! 目的：单类业务（例如 TCP 大并发或 DNS 突发）无法把进程内存吃干，
++//! 超限一侧先被削峰，其它类别仍有可用额度。
++
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++/// 资源类别
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Kind {
++    Tcp,
++    Udp,
++    Dns,
++}
++
++impl Kind {
++    fn index(self) -> usize {
++        match self {
++            Kind::Tcp => 0,
++            Kind::Udp => 1,
++            Kind::Dns => 2,
++        }
++    }
++}
++
++const KINDS: usize = 3;
++
++#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
++pub struct BudgetSnapshot {
++    /// 总预算（字节，0 = 不限）
++    pub total_bytes: usize,
++    /// 已占用（字节，所有类别合计）
++    pub used_bytes: usize,
++    pub tcp_bytes: usize,
++    pub udp_bytes: usize,
++    pub dns_bytes: usize,
++    /// 因超预算被拒绝的申请次数
++    pub rejected: u64,
++    /// 历史峰值占用（字节）
++    pub peak_bytes: usize,
++}
++
++struct Inner {
++    lock: Mutex<()>,
++    used: [AtomicUsize; KINDS],
++    /// 各类别自己的配额（字节，0 = 用总预算）
++    share: [AtomicUsize; KINDS],
++    total: AtomicUsize,
++    rejected: AtomicU64,
++    peak: AtomicUsize,
++}
++
++fn inner() -> &'static Inner {
++    static INNER: OnceLock<Inner> = OnceLock::new();
++    INNER.get_or_init(|| Inner {
++        lock: Mutex::new(()),
++        used: std::array::from_fn(|_| AtomicUsize::new(0)),
++        share: std::array::from_fn(|_| AtomicUsize::new(0)),
++        total: AtomicUsize::new(0),
++        rejected: AtomicU64::new(0),
++        peak: AtomicUsize::new(0),
++    })
++}
++
++/// 配置总预算（0 = 不限）。重复调用会热更预算。
++pub fn configure(total_bytes: usize) {
++    crate::bufpool::trim_udp_pool();
++    let _lock = inner().lock.lock().unwrap();
++    inner().total.store(total_bytes, Ordering::Relaxed);
++}
++
++/// 配置某个类别的配额（0 = 仅受总预算约束）
++pub fn configure_share(kind: Kind, bytes: usize) {
++    inner().share[kind.index()].store(bytes, Ordering::Relaxed);
++}
++
++/// 申请 `bytes` 字节额度。返回 None = 超预算（调用方决定拒绝请求还是降级）。
++pub fn try_acquire(kind: Kind, bytes: usize) -> Option<BudgetPermit> {
++    let i = inner();
++    // Serialize cross-category admission. Dropping a permit only releases capacity.
++    let _lock = i.lock.lock().unwrap();
++    let share = i.share[kind.index()].load(Ordering::Relaxed);
++    let total = total();
++    let current = snapshot();
++    let new_total = current.used_bytes.checked_add(bytes);
++    let reserve = i.share[Kind::Dns.index()]
++        .load(Ordering::Relaxed)
++        .min(total);
++    if new_total.is_none()
++        || (share != 0 && bytes > share.saturating_sub(active(kind)))
++        || (total != 0
++            && (bytes > total.saturating_sub(current.used_bytes)
++                || (kind != Kind::Dns
++                    && bytes
++                        > (total - reserve).saturating_sub(current.tcp_bytes + current.udp_bytes))))
++    {
++        i.rejected.fetch_add(1, Ordering::Relaxed);
++        return None;
++    }
++    let used_total = new_total.unwrap();
++    i.used[kind.index()].fetch_add(bytes, Ordering::Relaxed);
++    let mut peak = i.peak.load(Ordering::Relaxed);
++    while used_total > peak {
++        match i
++            .peak
++            .compare_exchange_weak(peak, used_total, Ordering::Relaxed, Ordering::Relaxed)
++        {
++            Ok(_) => break,
++            Err(cur) => peak = cur,
++        }
++    }
++    Some(BudgetPermit { kind, bytes })
++}
++
++/// 某类别当前占用（字节）
++pub fn active(kind: Kind) -> usize {
++    inner().used[kind.index()].load(Ordering::Relaxed)
++}
++
++/// 总预算（字节，0 = 不限）
++pub fn total() -> usize {
++    inner().total.load(Ordering::Relaxed)
++}
++
++/// 剩余可用额度（总预算为 0 时返回 None = 不限）
++pub fn remaining() -> Option<usize> {
++    let total = inner().total.load(Ordering::Relaxed);
++    if total == 0 {
++        return None;
++    }
++    let used: usize = snapshot().used_bytes;
++    Some(total.saturating_sub(used))
++}
++
++pub fn snapshot() -> BudgetSnapshot {
++    let i = inner();
++    let tcp = i.used[0].load(Ordering::Relaxed);
++    let udp = i.used[1].load(Ordering::Relaxed);
++    let dns = i.used[2].load(Ordering::Relaxed);
++    BudgetSnapshot {
++        total_bytes: i.total.load(Ordering::Relaxed),
++        used_bytes: tcp + udp + dns,
++        tcp_bytes: tcp,
++        udp_bytes: udp,
++        dns_bytes: dns,
++        rejected: i.rejected.load(Ordering::Relaxed),
++        peak_bytes: i.peak.load(Ordering::Relaxed),
++    }
++}
++
++/// 额度凭证：Drop 时归还
++#[derive(Debug)]
++pub struct BudgetPermit {
++    kind: Kind,
++    bytes: usize,
++}
++
++impl BudgetPermit {
++    pub fn bytes(&self) -> usize {
++        self.bytes
++    }
++    pub fn kind(&self) -> Kind {
++        self.kind
++    }
++}
++
++impl Drop for BudgetPermit {
++    fn drop(&mut self) {
++        inner().used[self.kind.index()].fetch_sub(self.bytes, Ordering::AcqRel);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// TCP 转发缓冲档位（#09）：按预算压力动态选档
++// ---------------------------------------------------------------------------
++
++/// 紧凑档：交互式/高并发压力下使用（上行 8KB，下行 32KB）
++pub const TCP_COMPACT: (usize, usize) = (8 * 1024, 32 * 1024);
++/// 常规档：网页/普通下载（上行 32KB，下行 128KB）
++pub const TCP_NORMAL: (usize, usize) = (32 * 1024, 128 * 1024);
++/// 大吞吐档：预算宽裕时的视频/大文件（上行 64KB，下行 256KB）
++pub const TCP_BULK: (usize, usize) = (64 * 1024, 256 * 1024);
++
++/// One transfer direction. Grow only after sustained full reads, never by
++/// connection count alone. Both buffers are charged during a replacement.
++pub struct RelayBuffer {
++    pub data: Box<[u8]>,
++    _permit: BudgetPermit,
++    sizes: [usize; 3],
++    streak: usize,
++    last: std::time::Instant,
++}
++
++impl RelayBuffer {
++    pub fn new(download: bool) -> Option<Self> {
++        let sizes = if download {
++            [TCP_COMPACT.1, TCP_NORMAL.1, TCP_BULK.1]
++        } else {
++            [TCP_COMPACT.0, TCP_NORMAL.0, TCP_BULK.0]
++        };
++        let permit = try_acquire(Kind::Tcp, sizes[0])?;
++        Some(Self {
++            data: vec![0; sizes[0]].into_boxed_slice(),
++            _permit: permit,
++            sizes,
++            streak: 0,
++            last: std::time::Instant::now(),
++        })
++    }
++
++    /// Called only after the previous contents have been fully written.
++    pub fn observe(&mut self, n: usize) {
++        let now = std::time::Instant::now();
++        let idle = now.duration_since(self.last).as_secs() >= 2;
++        self.last = now;
++        let len = self.data.len();
++        self.streak = if !idle && n == len {
++            self.streak + 1
++        } else {
++            0
++        };
++        if !idle && self.streak < 4 {
++            return;
++        }
++        self.streak = 0;
++        let snap = snapshot();
++        let tight = snap.total_bytes > 0 && snap.used_bytes >= snap.total_bytes / 4 * 3;
++        let next = if idle || tight {
++            self.sizes[0]
++        } else if len == self.sizes[0] {
++            self.sizes[1]
++        } else {
++            self.sizes[2]
++        };
++        if next != len
++            && let Some(permit) = try_acquire(Kind::Tcp, next)
++        {
++            self.data = vec![0; next].into_boxed_slice();
++            self._permit = permit;
++        }
++    }
++}
++
++/// 测试用：重置所有计数（不影响生产路径）
++#[doc(hidden)]
++pub fn reset_for_test() {
++    crate::bufpool::trim_udp_pool();
++    let i = inner();
++    for k in 0..KINDS {
++        i.used[k].store(0, Ordering::Relaxed);
++        i.share[k].store(0, Ordering::Relaxed);
++    }
++    i.total.store(0, Ordering::Relaxed);
++    i.rejected.store(0, Ordering::Relaxed);
++    i.peak.store(0, Ordering::Relaxed);
++}
++
++/// 串行化测试：预算为进程级共享状态
++pub fn test_guard() -> std::sync::MutexGuard<'static, ()> {
++    static LOCK: Mutex<()> = Mutex::new(());
++    LOCK.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn total_budget_rejects_and_releases() {
++        let _g = test_guard();
++        reset_for_test();
++        configure(1000);
++        let a = try_acquire(Kind::Tcp, 600).unwrap();
++        assert!(try_acquire(Kind::Tcp, 600).is_none(), "超总预算应被拒绝");
++        assert!(try_acquire(Kind::Udp, 400).is_some(), "其它类别仍可申请");
++        drop(a);
++        assert!(try_acquire(Kind::Tcp, 600).is_some());
++        let snap = snapshot();
++        assert_eq!(snap.rejected, 1);
++        assert!(snap.peak_bytes >= 1000);
++        reset_for_test();
++    }
++
++    #[test]
++    fn relay_tier_follows_pressure() {
++        let _g = test_guard();
++        reset_for_test();
++        configure(96 * 1024 * 1024);
++        let mut b = RelayBuffer::new(false).unwrap();
++        assert_eq!(b.data.len(), TCP_COMPACT.0);
++        for _ in 0..8 {
++            b.observe(b.data.len());
++        }
++        assert_eq!(b.data.len(), TCP_BULK.0);
++        b.last -= std::time::Duration::from_secs(3);
++        b.observe(1);
++        assert_eq!(b.data.len(), TCP_COMPACT.0);
++        drop(b);
++        let held: Vec<_> = (0..4000).filter_map(|_| RelayBuffer::new(true)).collect();
++        assert_eq!(held.len(), 3072);
++        assert_eq!(snapshot().used_bytes, total());
++        assert!(crate::get_udp_buf().is_none());
++        drop(held);
++        assert_eq!(snapshot().used_bytes, 0);
++        reset_for_test();
++    }
++
++    #[test]
++    fn parallel_admission_reserves_dns() {
++        let _g = test_guard();
++        reset_for_test();
++        configure(1024);
++        configure_share(Kind::Dns, 128);
++        let workers: Vec<_> = (0..16)
++            .map(|n| {
++                std::thread::spawn(move || {
++                    try_acquire(if n % 2 == 0 { Kind::Tcp } else { Kind::Udp }, 128)
++                })
++            })
++            .collect();
++        let permits: Vec<_> = workers
++            .into_iter()
++            .filter_map(|w| w.join().unwrap())
++            .collect();
++        assert_eq!(permits.len(), 7);
++        assert!(try_acquire(Kind::Dns, 128).is_some());
++        drop(permits);
++        reset_for_test();
++    }
++
++    #[test]
++    fn kind_share_isolated() {
++        let _g = test_guard();
++        reset_for_test();
++        configure(10_000);
++        configure_share(Kind::Dns, 500);
++        let p = try_acquire(Kind::Dns, 400).unwrap();
++        assert!(
++            try_acquire(Kind::Dns, 400).is_none(),
++            "DNS 配额内超额应被拒绝"
++        );
++        assert!(
++            try_acquire(Kind::Tcp, 400).is_some(),
++            "TCP 不受 DNS 配额影响"
++        );
++        drop(p);
++        assert!(try_acquire(Kind::Dns, 400).is_some());
++        reset_for_test();
++    }
++}
+diff --git a/crates/vp-common/src/bufpool.rs b/crates/vp-common/src/bufpool.rs
+index 465bc24..8e3ae62 100644
+--- a/crates/vp-common/src/bufpool.rs
++++ b/crates/vp-common/src/bufpool.rs
+@@ -85,7 +85,7 @@ impl Drop for PooledBuf {
+         ACTIVE.fetch_sub(1, Ordering::Relaxed);
+         if let Some(buf) = self.buf.take() {
+             let mut p = pool().lock().unwrap();
+-            if p.len() < POOL_CAP {
++            if crate::budget::total() == 0 && p.len() < POOL_CAP {
+                 p.push(buf);
+             }
+         }
+@@ -121,6 +121,7 @@ mod tests {
+
+     #[test]
+     fn metrics_track_active_and_hits() {
++        let _guard = crate::budget::test_guard();
+         let before = stats();
+         let b = get_buf();
+         let mid = stats();
+@@ -136,6 +137,7 @@ mod tests {
+
+     #[test]
+     fn rent_return() {
++        let _guard = crate::budget::test_guard();
+         let mut b = get_buf();
+         assert_eq!(b.spare_mut().len(), BUF_SIZE);
+         b.set_len(8);
+@@ -145,3 +147,135 @@ mod tests {
+         drop(b2);
+     }
+ }
++
++// ---------------------------------------------------------------------------
++// UDP 数据报接收缓冲池（#08）
++// ---------------------------------------------------------------------------
++
++/// 一个 UDP 数据报最大长度
++pub const UDP_BUF_SIZE: usize = 65535;
++/// 池内常驻块上限：128 * 64KB ≈ 8MB（够高并发小包会话复用）
++const UDP_POOL_CAP: usize = 128;
++
++#[derive(Debug, Clone, Copy, Default)]
++pub struct UdpBufPoolStats {
++    /// 当前租出块数
++    pub active: usize,
++    /// 池内闲置块数
++    pub idle: usize,
++    pub hits: u64,
++    pub misses: u64,
++    /// 历史峰值租出块数
++    pub peak: usize,
++}
++
++type UdpBlock = (Box<[u8; UDP_BUF_SIZE]>, crate::budget::BudgetPermit);
++static UDP_POOL: OnceLock<Mutex<Vec<UdpBlock>>> = OnceLock::new();
++static UDP_ACTIVE: AtomicUsize = AtomicUsize::new(0);
++static UDP_HITS: AtomicU64 = AtomicU64::new(0);
++static UDP_MISSES: AtomicU64 = AtomicU64::new(0);
++static UDP_PEAK: AtomicUsize = AtomicUsize::new(0);
++
++fn udp_pool() -> &'static Mutex<Vec<UdpBlock>> {
++    UDP_POOL.get_or_init(|| Mutex::new(Vec::new()))
++}
++
++pub(crate) fn trim_udp_pool() {
++    pool().lock().unwrap().clear();
++    udp_pool().lock().unwrap().clear();
++}
++
++pub fn get_udp_buf() -> Option<UdpRecvBuf> {
++    let pooled = udp_pool().lock().unwrap().pop();
++    let hit = pooled.is_some();
++    let (buf, permit) = match pooled {
++        Some(block) => block,
++        None => {
++            let permit = crate::budget::try_acquire(crate::budget::Kind::Udp, UDP_BUF_SIZE)?;
++            (Box::new([0u8; UDP_BUF_SIZE]), permit)
++        }
++    };
++    if hit {
++        UDP_HITS.fetch_add(1, Ordering::Relaxed);
++    } else {
++        UDP_MISSES.fetch_add(1, Ordering::Relaxed);
++    }
++    let active = UDP_ACTIVE.fetch_add(1, Ordering::AcqRel) + 1;
++    let mut peak = UDP_PEAK.load(Ordering::Relaxed);
++    while active > peak {
++        match UDP_PEAK.compare_exchange_weak(peak, active, Ordering::Relaxed, Ordering::Relaxed) {
++            Ok(_) => break,
++            Err(cur) => peak = cur,
++        }
++    }
++    Some(UdpRecvBuf { buf: Some(buf), permit: Some(permit) })
++}
++
++pub fn udp_pool_stats() -> UdpBufPoolStats {
++    UdpBufPoolStats {
++        active: UDP_ACTIVE.load(Ordering::Relaxed),
++        idle: udp_pool().lock().unwrap().len(),
++        hits: UDP_HITS.load(Ordering::Relaxed),
++        misses: UDP_MISSES.load(Ordering::Relaxed),
++        peak: UDP_PEAK.load(Ordering::Relaxed),
++    }
++}
++
++/// 池化数据报接收缓冲
++pub struct UdpRecvBuf {
++    buf: Option<Box<[u8; UDP_BUF_SIZE]>>,
++    permit: Option<crate::budget::BudgetPermit>,
++}
++
++impl UdpRecvBuf {
++    /// 可写视图（整块 64KB）
++    pub fn buf_mut(&mut self) -> &mut [u8] {
++        self.buf.as_mut().expect("buffer already released").as_mut_slice()
++    }
++
++    /// 只读视图（整块 64KB，读收到的字节时自行切片）
++    pub fn buf(&self) -> &[u8] {
++        self.buf.as_ref().expect("buffer already released").as_slice()
++    }
++}
++
++impl Drop for UdpRecvBuf {
++    fn drop(&mut self) {
++        UDP_ACTIVE.fetch_sub(1, Ordering::AcqRel);
++        if let Some(buf) = self.buf.take() {
++            let mut p = udp_pool().lock().unwrap();
++            let b = crate::budget::snapshot();
++            if b.total_bytes > 0 && b.used_bytes >= b.total_bytes / 4 * 3 {
++                p.clear();
++            } else if p.len() < UDP_POOL_CAP {
++                p.push((buf, self.permit.take().unwrap()));
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod udp_pool_tests {
++    use super::*;
++
++    #[test]
++    fn udp_buf_is_reused_without_losing_capacity() {
++        let _guard = crate::budget::test_guard();
++        crate::budget::reset_for_test();
++        let before = udp_pool_stats();
++        {
++            let mut b = get_udp_buf().unwrap();
++            assert_eq!(b.buf_mut().len(), UDP_BUF_SIZE);
++            b.buf_mut()[0] = 7;
++            assert_eq!(b.buf()[0], 7);
++        }
++        let mid = udp_pool_stats();
++        assert_eq!(mid.active, before.active, "归还后活跃数回落");
++        assert!(mid.idle <= UDP_POOL_CAP);
++        assert_eq!(crate::budget::snapshot().used_bytes, UDP_BUF_SIZE);
++        let again = get_udp_buf().unwrap();
++        let after = udp_pool_stats();
++        assert!(after.hits >= mid.hits, "归还的块应能复用");
++        drop(again);
++    }
++}
+diff --git a/crates/vp-common/src/lib.rs b/crates/vp-common/src/lib.rs
+index ffe0fb8..f0fab48 100644
+--- a/crates/vp-common/src/lib.rs
++++ b/crates/vp-common/src/lib.rs
+@@ -1,12 +1,14 @@
+ //! VP_Core 公共基础库。
+
+ pub mod addr;
++pub mod budget;
+ pub mod bufpool;
+ pub mod error;
+ pub mod stats;
+
+ pub use addr::{DstAddr, Host};
+-pub use bufpool::get_buf;
++pub use budget::{BudgetPermit, Kind as ResourceKind};
++pub use bufpool::{get_buf, get_udp_buf, udp_pool_stats, UdpRecvBuf};
+ pub use error::{Error, Result};
+ pub use stats::{ConnBudget, ConnPermit, ResourceLimits, Stats, StatsSnapshot};
+
+diff --git a/crates/vp-config/src/ir.rs b/crates/vp-config/src/ir.rs
+index 849174f..599c4c5 100644
+--- a/crates/vp-config/src/ir.rs
++++ b/crates/vp-config/src/ir.rs
+@@ -144,6 +144,8 @@ impl Config {
+             resource_limits: ResourceLimitsSpec {
+                 max_connections: self.resource_limits.max_connections,
+                 max_connections_per_inbound: self.resource_limits.max_connections_per_inbound,
++                memory_bytes: self.resource_limits.memory_bytes,
++                dns_concurrency: self.resource_limits.dns_concurrency,
+             },
+         };
+
+@@ -399,6 +401,8 @@ impl From<VpIr> for Config {
+         let resource_limits = ResourceLimitsConfig {
+             max_connections: ir.services.resource_limits.max_connections,
+             max_connections_per_inbound: ir.services.resource_limits.max_connections_per_inbound,
++            memory_bytes: ir.services.resource_limits.memory_bytes,
++            dns_concurrency: ir.services.resource_limits.dns_concurrency,
+         };
+
+         let knock = ir.security.knock.map(|k| KnockConfig {
+diff --git a/crates/vp-config/src/model.rs b/crates/vp-config/src/model.rs
+index 7d90ac7..ae9e51c 100644
+--- a/crates/vp-config/src/model.rs
++++ b/crates/vp-config/src/model.rs
+@@ -440,6 +440,23 @@ pub struct ResourceLimitsConfig {
+         skip_serializing_if = "Option::is_none"
+     )]
+     pub max_connections_per_inbound: Option<u32>,
++    /// 连接总内存预算（字节）。覆盖 TCP 转发缓冲 / UDP 数据报缓冲 / DNS 任务。
++    /// 缺省 = 不限制（桌面与服务端行为不变）。
++    #[serde(
++        alias = "memory-bytes",
++        alias = "memory_bytes",
++        default,
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub memory_bytes: Option<usize>,
++    /// DNS 查询并发上限（缺省 64）
++    #[serde(
++        alias = "dns-concurrency",
++        alias = "dns_concurrency",
++        default,
++        skip_serializing_if = "Option::is_none"
++    )]
++    pub dns_concurrency: Option<u32>,
+ }
+
+ /// 性能与套接字参数调优配置
+diff --git a/crates/vp-core/src/tunnel.rs b/crates/vp-core/src/tunnel.rs
+index fd95d3c..e94126b 100644
+--- a/crates/vp-core/src/tunnel.rs
++++ b/crates/vp-core/src/tunnel.rs
+@@ -142,6 +142,44 @@ impl<S: AsyncWrite + ?Sized + Unpin> AsyncWrite for CountWrite<'_, S> {
+     }
+ }
+
++// Flush buffered transports when reads stall. Each direction keeps its own
++// half-close and can resize only between completed writes.
++async fn adaptive_copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
++    mut reader: R, mut writer: W, download: bool,
++) -> io::Result<()> {
++    let mut buf = vp_common::budget::RelayBuffer::new(download)
++        .ok_or_else(|| io::Error::other("TCP buffer budget exhausted"))?;
++    let initial = buf.data.len();
++    let mut dirty = false;
++    loop {
++        let expanded = buf.data.len() > initial;
++        let read = poll_fn(|cx| {
++            let mut rb = ReadBuf::new(&mut buf.data);
++            match Pin::new(&mut reader).poll_read(cx, &mut rb) {
++                Poll::Ready(r) => Poll::Ready(r.map(|_| rb.filled().len())),
++                Poll::Pending => {
++                    if dirty {
++                        std::task::ready!(Pin::new(&mut writer).poll_flush(cx))?;
++                        dirty = false;
++                    }
++                    Poll::Pending
++                }
++            }
++        });
++        let n = if expanded {
++            match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
++                Ok(n) => n?,
++                Err(_) => { buf.observe(0); continue; }
++            }
++        } else { read.await? };
++        if n == 0 { return writer.shutdown().await; }
++        writer.write_all(&buf.data[..n]).await?;
++        dirty = true;
++        buf.observe(n);
++        tokio::task::consume_budget().await;
++    }
++}
++
+ /// 双向转发。返回 (up, down) 字节数。任何一侧结束都会向对端传播关闭。
+ pub async fn relay(
+     #[allow(unused_mut)] mut left: Box<dyn ProxyStream>,
+@@ -253,7 +291,7 @@ pub async fn relay(
+     };
+
+     // 无 QoS 限速 / Brutal / 用户配额时，走单任务双向直通快速路径：
+-    // 消除 2 次 tokio::spawn 与 BiLock 互斥锁开销，CPU 占用与调度损耗降至极致
++    // 两个方向在同一任务内推进，取消时一起释放。
+     let has_qos = hook.limiter.is_some() || hook.user.is_some() || hook.brutal.is_some();
+     if !has_qos {
+         let cancel = registered
+@@ -273,34 +311,25 @@ pub async fn relay(
+             t1: None,
+             t2: None,
+         };
+-        // 非对称自适应缓冲：代理流量 95%+ 为下行（视频/网页/文件），上行多为 ACK/头/按键；
+-        // 上行 32KB（仍是 tokio 默认 8KB 的 4 倍）+ 下行 128KB，单连接缓冲内存 256KB → 160KB（省 37.5%），
+-        // 等量内存可多承载约 60% 并发连接。下行 128KB 与缓冲池块尺寸对齐。
+-        const UP_BUF_SIZE: usize = 32 * 1024;
+-        const DOWN_BUF_SIZE: usize = 128 * 1024;
+         // Writes to the client are downloads, writes to the remote are uploads.
+-        let mut client = CountWrite {
++        let client = CountWrite {
+             inner: &mut left,
+             counter: &down,
+             global: hook.stats.as_ref().map(|s| &s.download),
+         };
+-        let mut remote = CountWrite {
++        let remote = CountWrite {
+             inner: &mut right,
+             counter: &up,
+             global: hook.stats.as_ref().map(|s| &s.upload),
+         };
+-        // Partial writes are already accounted for, including on I/O errors.
+-        // 连接被关闭（kill / close_all / kill_by_user）时取消令牌响起，
+-        // 立即结束本次直通转发，不留仍在传输的幽灵连接。
++        let (cr, cw) = tokio::io::split(client);
++        let (rr, rw) = tokio::io::split(remote);
+         tokio::select! {
+             biased;
+             _ = cancel.cancelled() => {}
+-            _ = tokio::io::copy_bidirectional_with_sizes(
+-                &mut client,
+-                &mut remote,
+-                UP_BUF_SIZE,
+-                DOWN_BUF_SIZE,
+-            ) => {}
++            _ = async {
++                tokio::try_join!(adaptive_copy(cr, rw, false), adaptive_copy(rr, cw, true))
++            } => {}
+         }
+         let up_bytes = up.load(Ordering::Relaxed);
+         let down_bytes = down.load(Ordering::Relaxed);
+@@ -339,6 +368,10 @@ pub async fn relay(
+
+     let fused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
++    let cancel = registered
++        .as_ref()
++        .map(|rc| rc.cancel.clone())
++        .unwrap_or_default();
+     let t1: JoinHandle<()> = tokio::spawn(pump(
+         lr,
+         rw,
+@@ -349,6 +382,7 @@ pub async fn relay(
+         brutal_pacer.clone(),
+         fused.clone(),
+         Dir::Up,
++        cancel.clone(),
+     ));
+     let t2: JoinHandle<()> = tokio::spawn(pump(
+         rr,
+@@ -360,16 +394,13 @@ pub async fn relay(
+         brutal_pacer,
+         fused.clone(),
+         Dir::Down,
++        cancel.clone(),
+     ));
+
+     if let (Some(t), Some(id)) = (&hook.table, id) {
+         t.attach_aborts(id, vec![t1.abort_handle(), t2.abort_handle()]);
+     }
+
+-    let cancel = registered
+-        .as_ref()
+-        .map(|rc| rc.cancel.clone())
+-        .unwrap_or_default();
+     let guard = RelayGuard {
+         table: hook.table.clone(),
+         id,
+@@ -442,12 +473,21 @@ async fn pump<R, W>(
+     brutal: Option<Arc<BrutalPacer>>,
+     fused: Arc<std::sync::atomic::AtomicBool>,
+     dir: Dir,
++    cancel: CancelToken,
+ ) where
+     R: AsyncRead + Unpin,
+     W: AsyncWrite + Unpin,
+ {
+     const MAX_CHAIN: usize = 4;
+     let mut bufs: Vec<vp_common::bufpool::PooledBuf> = Vec::with_capacity(MAX_CHAIN);
++    let acquire = || vp_common::budget::try_acquire(
++        vp_common::ResourceKind::Tcp, vp_common::bufpool::BUF_SIZE,
++    );
++    let Some(initial) = acquire() else {
++        cancel.cancel();
++        return;
++    };
++    let mut permits = vec![initial];
+     bufs.push(get_buf());
+     let mut lens = [0usize; MAX_CHAIN];
+     loop {
+@@ -469,6 +509,8 @@ async fn pump<R, W>(
+         // 有已就绪数据就追加，没有（Pending / EOF / 错误）带着已攒数据立即写出，绝不持数据阻塞
+         while count < MAX_CHAIN && lens[count - 1] >= 2048 {
+             if count == bufs.len() {
++                let Some(extra) = acquire() else { break };
++                permits.push(extra);
+                 bufs.push(get_buf());
+             }
+             match probe_read(&mut r, bufs[count].spare_mut()).await {
+diff --git a/crates/vp-ffi/src/lib.rs b/crates/vp-ffi/src/lib.rs
+index fb9a4d9..8a4e495 100644
+--- a/crates/vp-ffi/src/lib.rs
++++ b/crates/vp-ffi/src/lib.rs
+@@ -89,8 +89,9 @@ pub unsafe extern "C" fn vp_notify_network_change() -> c_int {
+
+     let closed = inst.app.conns.close_all();
+     inst.app.dns_handle.resolver().flush_cache();
+-    // 换了底层网络，旧网络下的嗅探结论同样失效
++    // 换了底层网络，旧网络下的嗅探结论与 DNS 短期失败缓存同样失效（#14）
+     vp_core::sniff::sniff_cache_clear();
++    vp_app::clear_dns_failure_cache();
+     tracing::info!("宿主通知网络变化：已清理 {closed} 条旧连接并刷新 DNS 缓存");
+     VP_OK
+ }
+diff --git a/crates/vp-ir/src/services.rs b/crates/vp-ir/src/services.rs
+index 793b717..a2fe626 100644
+--- a/crates/vp-ir/src/services.rs
++++ b/crates/vp-ir/src/services.rs
+@@ -34,4 +34,6 @@ pub struct TuningSpec {
+ pub struct ResourceLimitsSpec {
+     pub max_connections: Option<u32>,
+     pub max_connections_per_inbound: Option<u32>,
++    pub memory_bytes: Option<usize>,
++    pub dns_concurrency: Option<u32>,
+ }
+diff --git a/crates/vp-protocol/src/direct.rs b/crates/vp-protocol/src/direct.rs
+index f689afb..b317bc4 100644
+--- a/crates/vp-protocol/src/direct.rs
++++ b/crates/vp-protocol/src/direct.rs
+@@ -135,6 +135,7 @@ impl Outbound for DirectOutbound {
+         Ok(Box::new(DirectPacket {
+             sock: std::sync::Arc::new(sock),
+             target,
++            recv_buf: vp_common::get_udp_buf().ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
+         }))
+     }
+ }
+@@ -142,6 +143,8 @@ impl Outbound for DirectOutbound {
+ pub struct DirectPacket {
+     sock: std::sync::Arc<tokio::net::UdpSocket>,
+     target: std::net::SocketAddr,
++    /// 会话级复用接收缓冲（#08）：每次 recv 不再新分配 64KB
++    recv_buf: vp_common::UdpRecvBuf,
+ }
+
+ /// DIRECT UDP 直发句柄：NAT 命中会话时上行数据报绕过 mpsc 队列零调度发包，压低 Jitter
+@@ -165,13 +168,12 @@ impl PacketConn for DirectPacket {
+     }
+
+     async fn recv(&mut self) -> Result<UdpPacket> {
+-        let mut buf = vec![0u8; 65535];
+-        let n = self.sock.recv(&mut buf).await?;
+-        buf.truncate(n);
++        let n = self.sock.recv(self.recv_buf.buf_mut()).await?;
++        // 只按实际长度拷贝一份到 Bytes，缓冲本身留在会话里继续用
+         Ok(UdpPacket {
+             src: self.target,
+             dst: self.target,
+-            data: buf.into(),
++            data: bytes::Bytes::copy_from_slice(&self.recv_buf.buf()[..n]),
+         })
+     }
+
+diff --git a/crates/vp-protocol/src/juicity.rs b/crates/vp-protocol/src/juicity.rs
+index cb0ac04..15a2411 100644
+--- a/crates/vp-protocol/src/juicity.rs
++++ b/crates/vp-protocol/src/juicity.rs
+@@ -463,6 +463,7 @@ impl Outbound for JuicityOutbound {
+             send: Mutex::new(send),
+             first_sent: AtomicBool::new(false),
+             recv,
++            pending: Vec::new(),
+         }))
+     }
+
+@@ -477,6 +478,8 @@ struct JuicityPacketConn {
+     send: Mutex<quinn::SendStream>,
+     first_sent: AtomicBool,
+     recv: quinn::RecvStream,
++    /// 未读完的帧缓冲区：recv 被取消重轮询时不丢半帧（#07 公平调度前提）
++    pending: Vec<u8>,
+ }
+
+ impl JuicityPacketConn {
+@@ -517,66 +520,86 @@ impl PacketConn for JuicityPacketConn {
+
+     async fn recv(&mut self) -> Result<UdpPacket> {
+         let io = |e: String| Error::Io(std::io::Error::other(e));
+-        // 服务端回包：`ADDR PORT + LEN(2) 载荷`（无 network 字节）
+-        let mut atyp = [0u8; 1];
+-        self.recv
+-            .read_exact(&mut atyp)
+-            .await
+-            .map_err(|e| io(format!("juicity udp 读取: {e}")))?;
+-        let rest = match atyp[0] {
+-            0x01 => 6,
+-            0x03 => {
+-                let mut n = [0u8; 1];
+-                self.recv
+-                    .read_exact(&mut n)
+-                    .await
+-                    .map_err(|e| io(format!("juicity udp 读取: {e}")))?;
+-                n[0] as usize + 2
++        // 先把已缓冲的整帧解析出来；半帧继续读（read 可取消，不丢字节）
++        loop {
++            if let Some((src_addr, data, used)) = parse_juicity_udp_reply(&self.pending)? {
++                let src = match src_addr.host {
++                    Host::Ip(ip) => SocketAddr::new(ip, src_addr.port),
++                    // 域名源地址少见（DNS 应答均为 IP）；回退到关联目标
++                    Host::Domain(_) => match self.target.host {
++                        Host::Ip(ip) => SocketAddr::new(ip, self.target.port),
++                        Host::Domain(_) => {
++                            return Err(Error::Proto("juicity: 回包源地址为域名且目标不可解析"));
++                        }
++                    },
++                };
++                self.pending.drain(..used);
++                return Ok(UdpPacket {
++                    src,
++                    dst: src,
++                    data: Bytes::from(data),
++                });
+             }
+-            0x04 => 18,
+-            other => {
+-                return Err(Error::ProtoMsg(format!(
+-                    "juicity: 回包地址类型 {other:#x} 非法"
++            let mut tmp = [0u8; 4096];
++            let n = self
++                .recv
++                .read(&mut tmp)
++                .await
++                .map_err(|e| io(format!("juicity udp 读取: {e}")))?
++                .unwrap_or(0);
++            if n == 0 {
++                return Err(Error::Io(std::io::Error::new(
++                    std::io::ErrorKind::UnexpectedEof,
++                    "juicity udp 流已结束",
+                 )));
+             }
+-        };
+-        let mut rest_buf = vec![0u8; rest];
+-        self.recv
+-            .read_exact(&mut rest_buf)
+-            .await
+-            .map_err(|e| io(format!("juicity udp 读取: {e}")))?;
+-        let mut full = vec![atyp[0]];
+-        full.extend_from_slice(&rest_buf);
+-        let (src_addr, _) = decode_host_addr(&full)?;
+-        let mut len_buf = [0u8; 2];
+-        self.recv
+-            .read_exact(&mut len_buf)
+-            .await
+-            .map_err(|e| io(format!("juicity udp 读取: {e}")))?;
+-        let len = u16::from_be_bytes(len_buf) as usize;
+-        let mut data = vec![0u8; len];
+-        self.recv
+-            .read_exact(&mut data)
+-            .await
+-            .map_err(|e| io(format!("juicity udp 读取: {e}")))?;
+-        let src = match src_addr.host {
+-            Host::Ip(ip) => SocketAddr::new(ip, src_addr.port),
+-            // 域名源地址少见（DNS 应答均为 IP）；回退到关联目标
+-            Host::Domain(_) => match self.target.host {
+-                Host::Ip(ip) => SocketAddr::new(ip, self.target.port),
+-                Host::Domain(_) => {
+-                    return Err(Error::Proto("juicity: 回包源地址为域名且目标不可解析"));
+-                }
+-            },
+-        };
+-        Ok(UdpPacket {
+-            src,
+-            dst: src,
+-            data: Bytes::from(data),
+-        })
++            self.pending.extend_from_slice(&tmp[..n]);
++        }
+     }
+ }
+
++/// 解析一帧 juicity UDP 回包：`ADDR PORT + LEN(2) + 载荷`。
++/// 返回 `(源地址, 载荷, 本帧字节数)`；数据不足返回 Ok(None)。
++fn parse_juicity_udp_reply(buf: &[u8]) -> Result<Option<(DstAddr, Vec<u8>, usize)>> {
++    if buf.is_empty() {
++        return Ok(None);
++    }
++    // 1. 地址部分长度：atyp + 固定字节（域名长度可变）
++    let addr_len = match buf[0] {
++        0x01 => 1 + 4 + 2,
++        0x04 => 1 + 16 + 2,
++        0x03 => {
++            if buf.len() < 2 {
++                return Ok(None);
++            }
++            let dlen = buf[1] as usize;
++            if dlen == 0 {
++                return Err(Error::Proto("juicity: 回包域名为空"));
++            }
++            2 + dlen + 2
++        }
++        other => {
++            return Err(Error::ProtoMsg(format!(
++                "juicity: 回包地址类型 {other:#x} 非法"
++            )));
++        }
++    };
++    if buf.len() < addr_len + 2 {
++        return Ok(None);
++    }
++    let (src_addr, _) = decode_host_addr(&buf[..addr_len])?;
++    let len = u16::from_be_bytes([buf[addr_len], buf[addr_len + 1]]) as usize;
++    let total = addr_len + 2 + len;
++    if buf.len() < total {
++        return Ok(None);
++    }
++    Ok(Some((
++        src_addr,
++        buf[addr_len + 2..total].to_vec(),
++        total,
++    )))
++}
++
+ // ---------------------------------------------------------------------------
+ // 测试：最小 juicity 服务端 + 回环
+ // ---------------------------------------------------------------------------
+@@ -959,4 +982,27 @@ mod tests {
+     fn hex_encode(b: [u8; 32]) -> String {
+         b.iter().map(|x| format!("{x:02x}")).collect()
+     }
++
++    /// #07 前提：recv 被取消重轮询时半帧不丢（公平调度会反复取消/重试 recv）
++    #[test]
++    fn juicity_udp_reply_parser_handles_partial_frames() {
++        // IPv4：atyp=0x01, 4B ip, 2B port, len(2), payload
++        let mut frame = vec![0x01, 8, 8, 8, 8];
++        frame.extend_from_slice(&53u16.to_be_bytes());
++        frame.extend_from_slice(&4u16.to_be_bytes());
++        frame.extend_from_slice(b"ping");
++        for cut in 0..frame.len() {
++            assert!(
++                parse_juicity_udp_reply(&frame[..cut]).unwrap().is_none(),
++                "前 {cut} 字节不应解析出完整帧"
++            );
++        }
++        let (src, data, used) = parse_juicity_udp_reply(&frame).unwrap().unwrap();
++        assert_eq!(src.host.to_string(), "8.8.8.8");
++        assert_eq!(src.port, 53);
++        assert_eq!(data, b"ping");
++        assert_eq!(used, frame.len());
++        // 非法 atyp 直接报错，不会无限等
++        assert!(parse_juicity_udp_reply(&[0x7f, 0, 0]).is_err());
++    }
+ }
+diff --git a/crates/vp-protocol/src/snell.rs b/crates/vp-protocol/src/snell.rs
+index 84be8f1..942aefd 100644
+--- a/crates/vp-protocol/src/snell.rs
++++ b/crates/vp-protocol/src/snell.rs
+@@ -813,6 +813,7 @@ impl Outbound for SnellOutbound {
+             stream: tokio::sync::Mutex::new(stream),
+             local_addr,
+             target: dst.clone(),
++            pending: Vec::new(),
+         }))
+     }
+
+@@ -829,6 +830,8 @@ struct SnellPacketConn {
+     stream: tokio::sync::Mutex<Box<dyn ProxyStream>>,
+     local_addr: SocketAddr,
+     target: DstAddr,
++    /// 未读完的帧缓冲：recv 被取消重轮询时不丢半帧（#07 公平调度前提）
++    pending: Vec<u8>,
+ }
+
+ #[async_trait]
+@@ -847,47 +850,61 @@ impl PacketConn for SnellPacketConn {
+     }
+
+     async fn recv(&mut self) -> Result<UdpPacket> {
+-        let mut lock = self.stream.lock().await;
+-        let mut hdr = [0u8; 1];
+-        lock.read_exact(&mut hdr).await?;
+-        let atyp = hdr[0];
+-        let addr_bytes_len = match atyp {
+-            0x01 => 4,
+-            0x03 => {
+-                let mut dlen = [0u8; 1];
+-                lock.read_exact(&mut dlen).await?;
+-                dlen[0] as usize
++        // 帧解析可中断：半帧留在 self.pending，下次 poll 继续（read 可取消不丢字节）
++        loop {
++            if let Some((src_dst, data, used)) = parse_snell_udp_reply(&self.pending)? {
++                self.pending.drain(..used);
++                let src_ip = match src_dst.host {
++                    vp_common::addr::Host::Ip(ip) => ip,
++                    _ => "127.0.0.1".parse().unwrap(),
++                };
++                return Ok(UdpPacket {
++                    src: SocketAddr::new(src_ip, src_dst.port),
++                    dst: self.local_addr,
++                    data: Bytes::from(data),
++                });
+             }
+-            0x04 => 16,
+-            _ => return Err(Error::Proto("Snell UDP 非法地址类型")),
+-        };
+-        let mut full_addr = vec![atyp];
+-        if atyp == 0x03 {
+-            full_addr.push(addr_bytes_len as u8);
++            let mut lock = self.stream.lock().await;
++            let mut tmp = [0u8; 4096];
++            let n = tokio::io::AsyncReadExt::read(&mut **lock, &mut tmp).await?;
++            if n == 0 {
++                return Err(Error::Io(std::io::Error::new(
++                    std::io::ErrorKind::UnexpectedEof,
++                    "Snell UDP 流已结束",
++                )));
++            }
++            drop(lock);
++            self.pending.extend_from_slice(&tmp[..n]);
+         }
+-        let mut addr_rest = vec![0u8; addr_bytes_len + 2]; // IP/Domain + 2B Port
+-        lock.read_exact(&mut addr_rest).await?;
+-        full_addr.extend_from_slice(&addr_rest);
+-        let (src_dst, _) = decode_socks_addr(&full_addr)?;
+-
+-        let mut len_b = [0u8; 2];
+-        lock.read_exact(&mut len_b).await?;
+-        let datalen = u16::from_be_bytes(len_b) as usize;
+-        let mut data_buf = vec![0u8; datalen];
+-        lock.read_exact(&mut data_buf).await?;
+-
+-        let src_ip = match src_dst.host {
+-            vp_common::addr::Host::Ip(ip) => ip,
+-            _ => "127.0.0.1".parse().unwrap(),
+-        };
+-        let src_sock = SocketAddr::new(src_ip, src_dst.port);
++    }
++}
+
+-        Ok(UdpPacket {
+-            src: src_sock,
+-            dst: self.local_addr,
+-            data: Bytes::from(data_buf),
+-        })
++/// 解析一帧 Snell UDP 回包：`ADDR + LEN(2) + 载荷`；数据不足返回 Ok(None)
++fn parse_snell_udp_reply(buf: &[u8]) -> Result<Option<(DstAddr, Vec<u8>, usize)>> {
++    if buf.is_empty() {
++        return Ok(None);
++    }
++    let addr_len = match buf[0] {
++        0x01 => 1 + 4 + 2,
++        0x04 => 1 + 16 + 2,
++        0x03 => {
++            if buf.len() < 2 {
++                return Ok(None);
++            }
++            2 + buf[1] as usize + 2
++        }
++        _ => return Err(Error::Proto("Snell UDP 非法地址类型")),
++    };
++    if buf.len() < addr_len + 2 {
++        return Ok(None);
++    }
++    let (src_dst, _) = decode_socks_addr(&buf[..addr_len])?;
++    let len = u16::from_be_bytes([buf[addr_len], buf[addr_len + 1]]) as usize;
++    let total = addr_len + 2 + len;
++    if buf.len() < total {
++        return Ok(None);
+     }
++    Ok(Some((src_dst, buf[addr_len + 2..total].to_vec(), total)))
+ }
+
+ // ---------------------------------------------------------------------------
+@@ -1302,4 +1319,33 @@ mod tests {
+         tokio::join!(write_fut, read_fut);
+         assert_eq!(recv_big, vec![0xa5u8; 64 * 1024]);
+     }
++
++    /// #07 前提：recv 被取消重轮询时半帧不丢（公平调度会反复取消/重试 recv）
++    #[test]
++    fn snell_udp_reply_parser_handles_partial_frames() {
++        // DOMAIN 形式：atyp=0x03, len, host, port, len(2), payload
++        let mut frame = vec![0x03, 7];
++        frame.extend_from_slice(b"abc.com");
++        frame.extend_from_slice(&53u16.to_be_bytes());
++        frame.extend_from_slice(&5u16.to_be_bytes());
++        frame.extend_from_slice(b"hello");
++        // 逐字节喂：只要还不完整就返回 None，不报错也不丢数据
++        for cut in 0..frame.len() {
++            assert!(
++                parse_snell_udp_reply(&frame[..cut]).unwrap().is_none(),
++                "前 {cut} 字节不应解析出完整帧"
++            );
++        }
++        let (dst, data, used) = parse_snell_udp_reply(&frame).unwrap().unwrap();
++        assert_eq!(dst.host.to_string(), "abc.com");
++        assert_eq!(dst.port, 53);
++        assert_eq!(data, b"hello");
++        assert_eq!(used, frame.len());
++        // 尾随下一帧时只消费第一帧
++        let mut two = frame.clone();
++        two.extend_from_slice(&frame);
++        let (_, data2, used2) = parse_snell_udp_reply(&two).unwrap().unwrap();
++        assert_eq!(data2, b"hello");
++        assert_eq!(used2, frame.len());
++    }
+ }
+diff --git a/crates/vp-protocol/src/udp_out.rs b/crates/vp-protocol/src/udp_out.rs
+index 14dcefd..f66c3d8 100644
+--- a/crates/vp-protocol/src/udp_out.rs
++++ b/crates/vp-protocol/src/udp_out.rs
+@@ -22,6 +22,8 @@ pub struct Socks5PacketConn {
+     relay: Arc<UdpSocket>,
+     /// 会话目标：域名目标时下发域名，不能把 Fake-IP 发给代理服务端
+     target: DstAddr,
++    /// 会话级复用接收缓冲（#08）
++    recv_buf: vp_common::UdpRecvBuf,
+ }
+
+ pub async fn socks5_udp_connect(
+@@ -106,6 +108,7 @@ pub async fn socks5_udp_connect(
+         _ctrl: ctrl,
+         relay: Arc::new(relay),
+         target,
++        recv_buf: vp_common::get_udp_buf().ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
+     })
+ }
+
+@@ -137,9 +140,9 @@ impl PacketConn for Socks5PacketConn {
+     }
+
+     async fn recv(&mut self) -> Result<UdpPacket> {
+-        let mut buf = vec![0u8; 65535];
+         loop {
+-            let n = self.relay.recv(&mut buf).await?;
++            let n = self.relay.recv(self.recv_buf.buf_mut()).await?;
++            let buf = &self.recv_buf.buf()[..n];
+             tracing::debug!("socks5 udp 出站收到 {n}B");
+             if n < 4 || buf[2] != 0 {
+                 continue;
+@@ -340,6 +343,8 @@ pub struct SsUdpConn {
+     recv_state: Mutex<()>,
+     /// 会话目标：域名目标时下发域名，避免把 Fake-IP 发往远端
+     target: DstAddr,
++    /// 会话级复用接收缓冲（#08）
++    recv_buf: vp_common::UdpRecvBuf,
+ }
+
+ impl SsUdpConn {
+@@ -368,6 +373,7 @@ impl SsUdpConn {
+             packet_id: Arc::new(AtomicU64::new(0)),
+             recv_state: Mutex::new(()),
+             target,
++            recv_buf: vp_common::get_udp_buf().ok_or_else(|| vp_common::Error::Other("UDP buffer budget exhausted".into()))?,
+         })
+     }
+ }
+@@ -402,12 +408,14 @@ impl PacketConn for SsUdpConn {
+
+     async fn recv(&mut self) -> Result<UdpPacket> {
+         let _guard = self.recv_state.lock().await;
+-        let mut buf = vec![0u8; 65535];
+         loop {
+-            let (n, _) = self.sock.recv_from(&mut buf).await?;
+-            let Ok((src, payload)) =
+-                ss_decode_server_udp_dgram(&self.cipher, &self.key, self.session_id, &buf[..n])
+-            else {
++            let (n, _) = self.sock.recv_from(self.recv_buf.buf_mut()).await?;
++            let Ok((src, payload)) = ss_decode_server_udp_dgram(
++                &self.cipher,
++                &self.key,
++                self.session_id,
++                &self.recv_buf.buf()[..n],
++            ) else {
+                 continue;
+             };
+             return Ok(UdpPacket {
+diff --git a/crates/vp-router/src/group.rs b/crates/vp-router/src/group.rs
+index 71693fb..d960095 100644
+--- a/crates/vp-router/src/group.rs
++++ b/crates/vp-router/src/group.rs
+@@ -404,8 +404,6 @@ impl Group {
+                 return;
+             }
+         };
+-        // 高性能并发工作池：提升至 128 并发，100 节点在一轮内瞬间完成，彻底消除分批排队造成的长耗时
+-        const PROBE_WORKERS: usize = 128;
+         let semaphore = global_probe_semaphore().clone();
+         let members = Arc::new(self.members.clone());
+         let next = Arc::new(AtomicUsize::new(0));
+@@ -429,8 +427,18 @@ impl Group {
+                         break;
+                     }
+                     let m = members[i].clone();
+-                    let _permit = sem.acquire().await.ok();
+-                    let ms = match probe_target(&m, &target, Duration::from_secs(5)).await {
++                    // 并发名额与探测共享同一超时预算：排不上队按失败处理，不无限等待
++                    let budget = Duration::from_secs(5);
++                    let deadline = tokio::time::Instant::now() + budget;
++                    let _permit = match tokio::time::timeout_at(deadline, sem.acquire()).await {
++                        Ok(Ok(p)) => Some(p),
++                        _ => {
++                            results[i].store(u32::MAX, Ordering::Relaxed);
++                            continue;
++                        }
++                    };
++                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
++                    let ms = match probe_target(&m, &target, left).await {
+                         Ok(d) => (d.as_millis() as u32).max(1),
+                         Err(_) => u32::MAX,
+                     };
+@@ -587,31 +595,68 @@ impl ProbeTarget {
+     }
+ }
+
++pub const PROBE_WORKERS: usize = 32;
++
++fn probe_plan(host: &str, remaining: Duration) -> (Duration, Option<&'static str>) {
++    let host = host.trim_end_matches('.').to_ascii_lowercase();
++    let matches = |domain: &str| host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'));
++    let fallback = if matches("gstatic.com") || matches("google.com") {
++        "http://cp.cloudflare.com/generate_204"
++    } else if matches("cloudflare.com") {
++        "http://www.gstatic.com/generate_204"
++    } else {
++        return (remaining, None);
++    };
++    (remaining.mul_f64(0.7).max(Duration::from_millis(200)).min(remaining), Some(fallback))
++}
++
++#[test]
++fn custom_probe_uses_entire_budget() {
++    let duration = Duration::from_secs(5);
++    for host in ["notgoogle.com", "google.com.invalid", "custom.test"] {
++        assert_eq!(probe_plan(host, duration), (duration, None));
++    }
++    for host in ["WWW.GSTATIC.COM.", "google.com", "cp.cloudflare.com"] {
++        let (primary, backup) = probe_plan(host, duration);
++        assert_eq!(primary, Duration::from_millis(3500));
++        assert!(backup.is_some());
++    }
++}
++
+ /// 对任意独立出站节点执行 URL 延迟探测（返回毫秒，支持自定义超时与容灾回退）
++///
++/// 超时为**整次测速**的总预算：主目标用掉多少，备用目标就只剩多少，
++/// 不再让"主目标 + 备用目标"各吃一个完整超时（5 秒配置实际拖到 10 秒）。
+ pub async fn url_test_outbound_with_timeout(
+     o: &Arc<dyn Outbound>,
+     url: &str,
+     timeout: Duration,
+ ) -> Result<u32> {
+     let target = ProbeTarget::build(url)?;
++    let deadline = tokio::time::Instant::now() + timeout;
++    // Queue time counts towards the same deadline as both attempts.
+     let sem = global_probe_semaphore().clone();
+-    let _permit = sem.acquire().await.ok();
++    let _permit = match tokio::time::timeout_at(deadline, sem.acquire()).await {
++        Ok(Ok(p)) => Some(p),
++        _ => return Err(Error::Io(std::io::Error::new(
++            std::io::ErrorKind::TimedOut,
++            "probe: 并发名额等待超时",
++        ))),
++    };
+
+-    // 1. 优先尝试主测速目标
+-    match probe_target(o, &target, timeout).await {
++    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
++    let (primary_budget, fallback_url) = probe_plan(&target.host, remaining);
++    match probe_target(o, &target, primary_budget).await {
+         Ok(d) => Ok((d.as_millis() as u32).max(1)),
+         Err(primary_err) => {
+-            // 2. 跨目标双探活容灾：若主目标为 gstatic/google 失败，自动尝试 cloudflare 204；反之亦然
+-            let fallback_url = if url.contains("gstatic.com") || url.contains("google.com") {
+-                Some("http://cp.cloudflare.com/generate_204")
+-            } else if url.contains("cloudflare.com") {
+-                Some("http://www.gstatic.com/generate_204")
+-            } else {
+-                None
+-            };
++            // 备用目标只能用剩下的预算
++            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
++            if left < Duration::from_millis(50) {
++                return Err(primary_err);
++            }
+             if let Some(fb) = fallback_url {
+                 if let Ok(fb_target) = ProbeTarget::build(fb) {
+-                    if let Ok(d) = probe_target(o, &fb_target, timeout).await {
++                    if let Ok(d) = probe_target(o, &fb_target, left).await {
+                         return Ok((d.as_millis() as u32).max(1));
+                     }
+                 }
+@@ -694,7 +739,7 @@ async fn probe_target(
+
+ static PROBE_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+ fn global_probe_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+-    PROBE_SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(128)))
++    PROBE_SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PROBE_WORKERS)))
+ }
+
+ fn parse_test_url(url: &str) -> Result<(String, u16, String)> {
+diff --git a/crates/vp-tun/src/dns_gate.rs b/crates/vp-tun/src/dns_gate.rs
+new file mode 100644
+index 0000000..05f332f
+--- /dev/null
++++ b/crates/vp-tun/src/dns_gate.rs
+@@ -0,0 +1,330 @@
++//! Per-TUN admission, coalescing and short-lived transport failure cache.
++use std::collections::HashMap;
++use std::sync::{
++    Arc, Mutex,
++    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
++};
++use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
++use tokio::time::{Duration, Instant, timeout_at};
++
++pub(super) static DNS_LIMIT: AtomicUsize = AtomicUsize::new(64);
++static EPOCH: AtomicU64 = AtomicU64::new(0);
++static QUERIES: AtomicU64 = AtomicU64::new(0);
++static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
++static MERGED: AtomicU64 = AtomicU64::new(0);
++static HITS: AtomicU64 = AtomicU64::new(0);
++static ACTIVE: AtomicUsize = AtomicUsize::new(0);
++static LAST_MS: AtomicU64 = AtomicU64::new(0);
++static REJECTED: AtomicU64 = AtomicU64::new(0);
++const TTL: Duration = Duration::from_secs(5);
++const CAP: usize = 512;
++const TIMEOUT: Duration = Duration::from_millis(2500);
++
++pub fn set_dns_concurrency(n: usize) {
++    DNS_LIMIT.store(if n == 0 { 64 } else { n.min(4096) }, Relaxed);
++}
++pub fn clear_dns_fail_cache() {
++    EPOCH.fetch_add(1, Relaxed);
++}
++
++pub struct DnsMetrics {
++    pub inflight: usize,
++    pub queries: u64,
++    pub timeouts: u64,
++    pub coalesced: u64,
++    pub fail_cache_hits: u64,
++    pub rejected: u64,
++    pub last_ms: u64,
++}
++pub fn dns_metrics() -> DnsMetrics {
++    DnsMetrics {
++        inflight: ACTIVE.load(Relaxed),
++        queries: QUERIES.load(Relaxed),
++        timeouts: TIMEOUTS.load(Relaxed),
++        coalesced: MERGED.load(Relaxed),
++        fail_cache_hits: HITS.load(Relaxed),
++        rejected: REJECTED.load(Relaxed),
++        last_ms: LAST_MS.load(Relaxed),
++    }
++}
++
++pub(super) struct Ticket {
++    pub deadline: Instant,
++    _slot: OwnedSemaphorePermit,
++    _memory: vp_common::BudgetPermit,
++}
++pub(super) struct Reply {
++    pub deadline: Instant,
++    pub bytes: Vec<u8>,
++    pub _ticket: Ticket,
++}
++
++pub(super) fn servfail(query: &[u8]) -> Vec<u8> {
++    let mut r = vp_dns::wire::build_empty_response(query);
++    r[3] = 0x82;
++    r
++}
++
++// Only the transaction ID can differ: flags, class and EDNS options matter.
++type Key = (u64, Arc<[u8]>);
++type Answer = Option<Arc<[u8]>>;
++#[derive(Default)]
++struct State {
++    pending: HashMap<Key, watch::Receiver<Answer>>,
++    failures: HashMap<Key, (Instant, Arc<[u8]>, vp_common::BudgetPermit)>,
++    sweeping: bool,
++}
++pub(super) struct DnsGate {
++    slots: Arc<Semaphore>,
++    active: Semaphore,
++    state: Mutex<State>,
++}
++
++struct Leader<'a> {
++    gate: &'a DnsGate,
++    key: Key,
++    tx: watch::Sender<Answer>,
++}
++impl Drop for Leader<'_> {
++    fn drop(&mut self) {
++        // Remove before dropping the only sender. Cancellation wakes all followers.
++        self.gate.state.lock().unwrap().pending.remove(&self.key);
++    }
++}
++struct Running;
++impl Drop for Running {
++    fn drop(&mut self) {
++        ACTIVE.fetch_sub(1, Relaxed);
++    }
++}
++
++impl DnsGate {
++    pub fn new(limit: usize) -> Arc<Self> {
++        Arc::new(Self {
++            slots: Arc::new(Semaphore::new(limit * 2)),
++            active: Semaphore::new(limit),
++            state: Mutex::default(),
++        })
++    }
++    pub fn admit(&self) -> Option<Ticket> {
++        QUERIES.fetch_add(1, Relaxed);
++        let deadline = Instant::now() + TIMEOUT;
++        let slot = self.slots.clone().try_acquire_owned().ok();
++        let ticket = slot.and_then(|slot| {
++            Some(Ticket {
++                deadline,
++                _slot: slot,
++                _memory: vp_common::budget::try_acquire(vp_common::ResourceKind::Dns, 8192)?,
++            })
++        });
++        if ticket.is_none() {
++            REJECTED.fetch_add(1, Relaxed);
++        }
++        ticket
++    }
++
++    fn remember(self: &Arc<Self>, key: Key, bytes: Arc<[u8]>) {
++        // Never synthesize a cached response for NXDOMAIN, NODATA or REFUSED.
++        if bytes.len() < 12 || bytes[3] & 15 != 2 || key.0 != EPOCH.load(Relaxed) {
++            return;
++        }
++        let mut s = self.state.lock().unwrap();
++        if s.failures.len() >= CAP {
++            return;
++        }
++        let Some(mem) = vp_common::budget::try_acquire(
++            vp_common::ResourceKind::Dns,
++            key.1.len() + bytes.len() + 128,
++        ) else {
++            return;
++        };
++        s.failures.insert(key, (Instant::now() + TTL, bytes, mem));
++        if s.sweeping {
++            return;
++        }
++        s.sweeping = true;
++        let weak = Arc::downgrade(self);
++        tokio::spawn(async move {
++            loop {
++                let next = {
++                    let Some(g) = weak.upgrade() else { break };
++                    let mut state = g.state.lock().unwrap();
++                    let now = Instant::now();
++                    state
++                        .failures
++                        .retain(|k, (until, _, _)| *until > now && k.0 == EPOCH.load(Relaxed));
++                    let Some(next) = state.failures.values().map(|e| e.0).min() else {
++                        state.sweeping = false;
++                        break;
++                    };
++                    next
++                };
++                tokio::time::sleep_until(next).await;
++            }
++        });
++    }
++
++    pub async fn answer(
++        self: &Arc<Self>,
++        query: &[u8],
++        deadline: Instant,
++        resolve: impl std::future::Future<Output = Vec<u8>>,
++    ) -> Vec<u8> {
++        let started = Instant::now();
++        let key = (EPOCH.load(Relaxed), Arc::<[u8]>::from(&query[2..]));
++        let lookup = async {
++            let role = {
++                let mut s = self.state.lock().unwrap();
++                if let Some((until, bytes, _)) = s.failures.get(&key)
++                    && *until > Instant::now()
++                {
++                    HITS.fetch_add(1, Relaxed);
++                    return Some(bytes.clone());
++                }
++                if let Some(rx) = s.pending.get(&key) {
++                    Err(rx.clone())
++                } else {
++                    let (tx, rx) = watch::channel(None);
++                    s.pending.insert(key.clone(), rx);
++                    Ok(Leader {
++                        gate: self,
++                        key: key.clone(),
++                        tx,
++                    })
++                }
++            };
++            match role {
++                Ok(leader) => {
++                    let _permit = self.active.acquire().await.ok()?;
++                    ACTIVE.fetch_add(1, Relaxed);
++                    let _running = Running;
++                    let bytes = Arc::<[u8]>::from(resolve.await);
++                    self.remember(key.clone(), bytes.clone());
++                    leader.tx.send_replace(Some(bytes.clone()));
++                    Some(bytes)
++                }
++                Err(mut rx) => {
++                    MERGED.fetch_add(1, Relaxed);
++                    rx.changed().await.ok()?;
++                    rx.borrow_and_update().clone()
++                }
++            }
++        };
++        let result = timeout_at(deadline, lookup).await;
++        LAST_MS.store(started.elapsed().as_millis() as u64, Relaxed);
++        match result {
++            Ok(Some(bytes)) if bytes.len() >= 12 && key.0 == EPOCH.load(Relaxed) => {
++                let mut r = bytes.to_vec();
++                r[..2].copy_from_slice(&query[..2]);
++                r
++            }
++            Err(_) => {
++                TIMEOUTS.fetch_add(1, Relaxed);
++                servfail(query)
++            }
++            _ => servfail(query),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use vp_dns::wire::{QType, build_empty_response, build_query};
++    fn query(id: u16) -> Vec<u8> {
++        build_query(id, "absent.test", QType::A)
++    }
++
++    #[tokio::test]
++    async fn queue_is_bounded_and_wait_counts_toward_deadline() {
++        let g = DnsGate::new(1);
++        let a = g.admit().unwrap();
++        let _b = g.admit().unwrap();
++        assert!(g.admit().is_none());
++        drop(a);
++        assert!(g.admit().is_some());
++        let _lock = g.active.acquire().await.unwrap();
++        let q = query(1);
++        let r = g
++            .answer(&q, Instant::now() + Duration::from_millis(20), async {
++                panic!()
++            })
++            .await;
++        assert_eq!(r, servfail(&q));
++        assert!(g.state.lock().unwrap().pending.is_empty());
++    }
++
++    #[tokio::test]
++    async fn concurrent_requests_share_work_and_restore_ids() {
++        let g = DnsGate::new(1);
++        let (a, b) = (query(1), query(2));
++        let deadline = Instant::now() + TIMEOUT;
++        let (first, second) = tokio::join!(biased;
++            g.answer(&a,deadline,async { tokio::task::yield_now().await;build_empty_response(&a) }),
++            g.answer(&b,deadline,async {panic!("duplicate resolution")}));
++        assert_eq!(first, build_empty_response(&a));
++        assert_eq!(second, build_empty_response(&b));
++        assert!(g.state.lock().unwrap().pending.is_empty());
++    }
++
++    #[tokio::test]
++    async fn cancelled_leader_releases_followers_and_permit() {
++        let g = DnsGate::new(1);
++        let q = query(3);
++        let deadline = Instant::now() + TIMEOUT;
++        let leader = g.answer(&q, deadline, std::future::pending());
++        let follower = g.answer(&q, deadline, async { panic!() });
++        let mut leader = Box::pin(leader);
++        tokio::pin!(follower);
++        tokio::select! {biased;
++            _ = &mut leader => panic!(),
++            _ = &mut follower => panic!(),
++            _ = tokio::task::yield_now() => {}
++        }
++        drop(leader);
++        assert_eq!(
++            timeout_at(Instant::now() + Duration::from_millis(100), follower)
++                .await
++                .unwrap(),
++            servfail(&q)
++        );
++        assert_eq!(g.active.available_permits(), 1);
++        assert!(g.state.lock().unwrap().pending.is_empty());
++    }
++
++    #[tokio::test]
++    async fn only_servfail_cached_and_variants_are_distinct() {
++        let g = DnsGate::new(1);
++        let q = query(1);
++        for code in [3, 5, 0, 2] {
++            let mut r = build_empty_response(&q);
++            r[3] |= code;
++            assert_eq!(
++                g.answer(&q, Instant::now() + TIMEOUT, async { r.clone() })
++                    .await,
++                r
++            );
++        }
++        let mut other = query(2);
++        assert_eq!(
++            g.answer(&other, Instant::now() + TIMEOUT, async { panic!() })
++                .await,
++            servfail(&other)
++        );
++        other[2] ^= 1;
++        assert_eq!(
++            g.answer(&other, Instant::now() + TIMEOUT, async {
++                build_empty_response(&other)
++            })
++            .await,
++            build_empty_response(&other)
++        );
++        for i in 0..CAP + 10 {
++            let key = (EPOCH.load(Relaxed), Arc::from(i.to_be_bytes().as_slice()));
++            g.remember(key, servfail(&q).into());
++        }
++        assert_eq!(g.state.lock().unwrap().failures.len(), CAP);
++        tokio::time::sleep(TTL + Duration::from_millis(100)).await;
++        assert!(g.state.lock().unwrap().failures.is_empty());
++    }
++}
+diff --git a/crates/vp-tun/src/lib.rs b/crates/vp-tun/src/lib.rs
+index f466982..d96a200 100644
+--- a/crates/vp-tun/src/lib.rs
++++ b/crates/vp-tun/src/lib.rs
+@@ -397,17 +397,18 @@ async fn run_with_device<D>(
+ where
+     D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+ {
++    let dns = DnsGate::new(DNS_LIMIT.load(std::sync::atomic::Ordering::Relaxed));
+     let mut stack_cfg = IpStackConfig::default();
+     stack_cfg
+         .mtu(cfg.mtu)
+         .map_err(|e| Error::Config(format!("MTU 非法: {e}")))?;
+     stack_cfg.packet_information(false);
+-    // 用户态 TCP 栈缓冲调优：ipstack 默认 read_buffer/max_unacked 仅 16KB，
+-    // 高 BDP 跨洋链路（1Gbps×200ms ≈ 25MB 窗口需求）下单流吞吐被死死压住；
+-    // 256KB 读缓冲 + 1MB 未确认窗口可提升单流吞吐一个数量级（内存代价 ≈ 每活跃流 ~1.25MB）
++    // Charge the configured read and unacked windows for the lifetime of each flow.
++    let bounded = vp_common::budget::total() != 0;
+     let mut tcp_cfg = ipstack::TcpConfig::default();
+-    tcp_cfg.read_buffer_size = 256 * 1024;
+-    tcp_cfg.max_unacked_bytes = 1024 * 1024;
++    tcp_cfg.read_buffer_size = if bounded { 64 * 1024 } else { 256 * 1024 };
++    tcp_cfg.max_unacked_bytes = if bounded { 192 * 1024 } else { 1024 * 1024 };
++    let window_bytes = tcp_cfg.read_buffer_size + tcp_cfg.max_unacked_bytes as usize;
+     stack_cfg.with_tcp_config(tcp_cfg);
+     let (tx, mut failure) = tokio::sync::oneshot::channel();
+     let mut stack = IpStack::new(stack_cfg, WatchedTun { dev, failed: Some(tx) });
+@@ -425,11 +426,15 @@ where
+         let pool = pool.clone();
+         let resolver = resolver.clone();
+         let filter = filter.clone();
++        let dns = dns.clone();
+         let dns_hijack = cfg.dns_hijack;
+         let fake_ip_enabled = cfg.fake_ip_enabled;
+         tokio::spawn(async move {
+             match stream {
+                 IpStackStream::Tcp(tcp) => {
++                    let Some(_window) = vp_common::budget::try_acquire(
++                        vp_common::ResourceKind::Tcp, window_bytes,
++                    ) else { return };
+                     let dst_ip = tcp.peer_addr().ip();
+                     let dst_port = tcp.peer_addr().port();
+                     // Fake-IP 关闭时不反查：池可能还被独立 DNS 或旧映射占用，
+@@ -448,7 +453,7 @@ where
+                     let dst_ip = udp.peer_addr().ip();
+                     let dst_port = udp.peer_addr().port();
+                     if dns_hijack && dst_port == 53 {
+-                        handle_dns(udp, pool, resolver, filter, ipv6, fake_ip_enabled).await;
++                        handle_dns(udp, dns, pool, resolver, filter, ipv6, fake_ip_enabled).await;
+                         return;
+                     }
+                     let fake_domain = fake_ip_enabled.then(|| pool.reverse(dst_ip)).flatten();
+@@ -588,7 +593,9 @@ async fn dispatch_udp(
+ ) -> Result<()> {
+     use tokio::io::AsyncReadExt;
+
+-    let mut up_buf = [0u8; 65535];
++    let mut upload = vp_common::get_udp_buf()
++        .ok_or_else(|| Error::Other("TUN UDP buffer budget exhausted".into()))?;
++    let up_buf = upload.buf_mut();
+     let mut first_n: Option<usize> = None;
+
+     // 若目标为纯 IP 且是常见 QUIC 端口，先读首包并尝试解密提取 QUIC Initial SNI。
+@@ -602,7 +609,7 @@ async fn dispatch_udp(
+         };
+         let mut domain = None;
+         if let Ok(Ok(n)) =
+-            tokio::time::timeout(std::time::Duration::from_millis(50), udp.read(&mut up_buf)).await
++            tokio::time::timeout(std::time::Duration::from_millis(50), udp.read(up_buf)).await
+         {
+             if n == 0 {
+                 return Ok(());
+@@ -692,45 +699,47 @@ async fn dispatch_udp(
+                 .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+             ctx.stats.add_up(n as u64);
+         }
+-        let idle_timeout = std::time::Duration::from_secs(60);
++        enum Event {
++            Up(std::io::Result<usize>),
++            Down(Result<UdpPacket>),
++        }
++        let mut prefer_up = first_n.is_none();
+         loop {
+-            tokio::select! {
+-                up = udp.read(&mut up_buf) => {
+-                    match up {
+-                        Ok(0) | Err(_) => break,
+-                        Ok(n) => {
+-                            let pkt = UdpPacket {
+-                                src: dst_addr,
+-                                dst: dst_addr,
+-                                data: up_buf[..n].to_vec().into(),
+-                            };
+-                            if conn.send(&pkt).await.is_err() {
+-                                break;
+-                            }
+-                            rc.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+-                            ctx.stats.add_up(n as u64);
+-                        }
+-                    }
++            let idle = tokio::time::sleep(std::time::Duration::from_secs(60));
++            let event = if prefer_up {
++                tokio::select! {
++                    biased;
++                    _ = idle => break,
++                    up = udp.read(up_buf) => Event::Up(up),
++                    down = conn.recv() => Event::Down(down),
+                 }
+-                r = conn.recv() => {
+-                    match r {
+-                        Ok(pkt) => {
+-                            use tokio::io::AsyncWriteExt;
+-                            if udp.write_all(&pkt.data).await.is_err() {
+-                                break;
+-                            }
+-                            rc.down
+-                                .fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+-                            ctx.stats.add_down(pkt.data.len() as u64);
+-                        }
+-                        Err(_) => break,
+-                    }
++            } else {
++                tokio::select! {
++                    biased;
++                    _ = idle => break,
++                    down = conn.recv() => Event::Down(down),
++                    up = udp.read(up_buf) => Event::Up(up),
++                }
++            };
++            match event {
++                Event::Up(Ok(0) | Err(_)) | Event::Down(Err(_)) => break,
++                Event::Up(Ok(n)) => {
++                    let pkt = UdpPacket { src: dst_addr, dst: dst_addr,
++                        data: bytes::Bytes::copy_from_slice(&up_buf[..n]) };
++                    if conn.send(&pkt).await.is_err() { break; }
++                    rc.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
++                    ctx.stats.add_up(n as u64);
++                    prefer_up = false;
+                 }
+-                _ = tokio::time::sleep(idle_timeout) => {
+-                    // 超过 60 秒无双向数据报，自动退出并释放 UDP 会话
+-                    break;
++                Event::Down(Ok(pkt)) => {
++                    use tokio::io::AsyncWriteExt;
++                    if udp.write_all(&pkt.data).await.is_err() { break; }
++                    rc.down.fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
++                    ctx.stats.add_down(pkt.data.len() as u64);
++                    prefer_up = true;
+                 }
+             }
++            tokio::task::consume_budget().await;
+         }
+     };
+     tokio::select! {
+@@ -742,9 +751,13 @@ async fn dispatch_udp(
+     Ok(())
+ }
+
+-/// DNS 劫持：就地并发应答（fake-ip / PTR / Type 65 极速空应答 / 防环路物理出站上游转发）
++mod dns_gate;
++use dns_gate::{DnsGate, DNS_LIMIT, servfail};
++pub use dns_gate::{clear_dns_fail_cache, dns_metrics, set_dns_concurrency, DnsMetrics};
++
+ async fn handle_dns(
+     udp: ipstack::IpStackUdpStream,
++    gate: Arc<DnsGate>,
+     pool: Arc<FakeIpPool>,
+     resolver: Arc<Resolver>,
+     filter: Arc<Vec<String>>,
+@@ -753,34 +766,29 @@ async fn handle_dns(
+ ) {
+     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+     let (mut reader, mut writer) = tokio::io::split(udp);
+-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+-
++    let (tx, mut rx) = tokio::sync::mpsc::channel::<dns_gate::Reply>(64);
+     let writer_task = tokio::spawn(async move {
+-        while let Some(resp) = rx.recv().await {
+-            if writer.write_all(&resp).await.is_err() {
++        while let Some(reply) = rx.recv().await {
++            if let Ok(Err(_)) = tokio::time::timeout_at(reply.deadline, writer.write_all(&reply.bytes)).await {
+                 break;
+             }
+         }
+     });
+-
+     let mut buf = vec![0u8; 1500];
+-    loop {
+-        let n = match reader.read(&mut buf).await {
+-            Ok(n) if n > 0 => n,
+-            _ => break,
+-        };
++    while let Ok(n) = reader.read(&mut buf).await {
++        if n == 0 || tx.is_closed() { break; }
++        if n < 12 || vp_dns::wire::parse_query(&buf[..n]).is_none() { continue; }
++        // Bound queued and executing work before copying packets or spawning.
++        let Some(ticket) = gate.admit() else { continue };
+         let query = buf[..n].to_vec();
+-        let pool = pool.clone();
+-        let resolver = resolver.clone();
+-        let filter = filter.clone();
+-        let tx = tx.clone();
++        let (pool, resolver, filter) = (pool.clone(), resolver.clone(), filter.clone());
++        let (gate, tx) = (gate.clone(), tx.clone());
+         tokio::spawn(async move {
+-            let resp =
+-                build_dns_reply(&query, &pool, &resolver, &filter, ipv6, fake_ip_enabled).await;
+-            let _ = tx.send(resp).await;
++            let bytes = gate.answer(&query, ticket.deadline,
++                build_dns_reply(&query, &pool, &resolver, &filter, ipv6, fake_ip_enabled)).await;
++            let _ = tx.try_send(dns_gate::Reply { deadline: ticket.deadline, bytes, _ticket: ticket });
+         });
+     }
+-
+     drop(tx);
+     let _ = writer_task.await;
+ }
+@@ -836,17 +844,18 @@ pub async fn build_dns_reply(
+                     tokio::time::timeout(std::time::Duration::from_millis(1500), fwd.recv(&mut buf))
+                         .await
+                 {
+-                    let mut out = buf[..n].to_vec();
+-                    if query.len() >= 2 && out.len() >= 2 {
+-                        out[0] = query[0];
+-                        out[1] = query[1];
++                    let out = buf[..n].to_vec();
++                    if n < 12 || out[2] & 0x80 == 0
++                        || vp_dns::wire::parse_query(&out) != vp_dns::wire::parse_query(query)
++                    {
++                        return servfail(query);
+                     }
+                     return out;
+                 }
+             }
+         }
+     }
+-    vp_dns::wire::build_empty_response(query)
++    servfail(query)
+ }
+
+ fn parse_ptr_name(name: &str) -> Option<std::net::Ipv4Addr> {
+@@ -1001,6 +1010,7 @@ mod tests {
+         h.lock().unwrap().mark_stopped();
+         assert!(!h.lock().unwrap().running);
+     }
++
+ }
+
+ #[tokio::test]

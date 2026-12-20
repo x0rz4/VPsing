@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Set repository variables to point at WEP-56/vp_core once the fork exists.
+  # Until then the pinned upstream commit + local patch queue is reproducible.
+  VPCORE_REPO: ${{ vars.VPCORE_REPO || 'https://github.com/mateo-ki/vp_core.git' }}
+  VPCORE_REF: ${{ vars.VPCORE_REF || '6546b753b39da4283ce4bde178cb8ada7fc4fbf6' }}
+
+jobs:
+  vpcore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 3.5.4 --locked
+
+      - name: Fetch vp_core and apply local patches
+        run: tool/fetch_vpcore.sh
+      - name: Verify patch replay and recovery
+        run: tool/test_vpcore_patches.sh
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: third_party/vp_core -> target
+
+      - name: Test vp_core
+        run: cargo test --workspace --locked
+        working-directory: third_party/vp_core
+
+      - name: Build Android libraries
+        run: tool/build_vpcore.sh dist/jniLibs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vpcore-jniLibs
+          path: dist/jniLibs
+          if-no-files-found: error
+
+  android:
+    needs: vpcore
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.41.9
+          cache: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vpcore-jniLibs
+          path: android/app/src/main/jniLibs
+
+      - run: flutter pub get
+
+      - run: flutter analyze
+
+      - run: flutter test
+
+      - name: Build debug APK (Kotlin + jniLibs integration)
+        run: flutter build apk --debug
+
+      - name: Verify packaged JNI exports and 16 KB alignment
+        run: |
+          apk=build/app/outputs/flutter-apk/app-debug.apk
+          tool/verify_vpcore.sh "$apk"
+          zipalign="$(find "$ANDROID_HOME/build-tools" -name zipalign | sort -V | tail -1)"
+          "$zipalign" -c -P 16 -v 4 "$apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flsing-debug-apk
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error

@@ -1,0 +1,1115 @@
+diff --git a/crates/vp-app/src/lib.rs b/crates/vp-app/src/lib.rs
+index 2bd8833..2195cea 100644
+--- a/crates/vp-app/src/lib.rs
++++ b/crates/vp-app/src/lib.rs
+@@ -1008,6 +1008,8 @@ impl App {
+             .into_iter()
+             .chain(cfg.proxy_groups.iter().map(|g| g.name.clone()))
+             .collect();
++        // 编译输入：已解析规则集共享 Arc，编译阶段不再重复解析（#10）
++        let providers_map = provider_map(&providers);
+         let rules = {
+             let is_known = |t: &str| known.contains(t) || vp_config::is_builtin(t);
+             let env = CompileEnv {
+@@ -1015,7 +1017,7 @@ impl App {
+                 geosite: &geosite,
+                 geoip: &geoip,
+                 asn: &asn,
+-                providers: &providers,
++                providers: &providers_map,
+                 sub_rules: &cfg.sub_rules,
+             };
+             vp_rule::compile(&cfg.rules, &env).map_err(|errs| {
+@@ -1104,133 +1106,51 @@ impl App {
+         let conns = Arc::new(ConnTable::new());
+         let user_manager = Arc::new(vp_core::UserManager::new());
+ 
+-        // 规则提供者定时后台更新任务
++        // 规则提供者定时后台更新任务（#11）：抓取与编译解耦。
++        // 各 provider 只负责按自身上报间隔抓取并投递结果，由单个协调任务在短窗口内
++        // 合并成一批：只解析变化的规则集、只编译一次、全部成功后一次替换路由。
+         if start_listeners {
+-            let providers_state = Arc::new(RwLock::new(providers.clone()));
+-            for (name, p) in &cfg.rule_providers {
+-                if let Some(ref url) = p.url {
+-                    let cached_source = p.path.as_ref().is_some_and(|path| is_source_cache(Path::new(path)));
+-                    let interval = rule_refresh_seconds(p.interval, cached_source);
+-                    if interval > 0 {
+-                        let name = name.clone();
+-                        let url = url.clone();
+-                        let behavior = match vp_rule::provider::Behavior::parse(
+-                            p.behavior.as_deref().unwrap_or("domain"),
+-                        ) {
+-                            Ok(b) => b,
+-                            Err(_) => continue,
+-                        };
+-                        let cache_path = p
+-                            .path
+-                            .as_ref()
+-                            .map(|p| base_dir.join(p))
+-                            .unwrap_or_else(|| base_dir.join(".cache").join(format!("{name}.txt")));
+-                        let router_handle = router_handle.clone();
+-                        let providers_state = providers_state.clone();
+-                        let rules_spec = cfg.rules.clone();
+-                        let sub_rules = cfg.sub_rules.clone();
+-                        let known = known.clone();
+-                        let geosite = geosite.clone();
+-                        let geoip = geoip.clone();
+-                        let asn = asn.clone();
+-
+-                        // Preserve the provider's own update interval across reconnects.
+-                        let age = if cached_source {
+-                            std::fs::metadata(&cache_path).and_then(|m| m.modified()).ok()
+-                                .and_then(|m| m.elapsed().ok()).map(|age| age.as_secs()).unwrap_or(0)
+-                        } else { 0 };
+-                        tokio::spawn(async move {
+-                            let delay = std::time::Duration::from_secs(interval.saturating_sub(age).max(1));
+-                            let mut ticker = tokio::time::interval_at(
+-                                tokio::time::Instant::now() + delay,
+-                                std::time::Duration::from_secs(interval.max(1)),
+-                            );
+-                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+-                            loop {
+-                                ticker.tick().await;
+-                                let u = url.clone();
+-                                let fetch_res = tokio::task::spawn_blocking(move || {
+-                                    fetch_rule_source(&u, crate::consts::USER_AGENT_RULE_PROVIDER, behavior)
+-                                })
+-                                .await;
+-                                match fetch_res {
+-                                    Ok(Ok(new_bytes)) => {
+-                                        let is_same = {
+-                                            let guard = providers_state.read().unwrap();
+-                                            guard
+-                                                .get(&name)
+-                                                .map(|(_, old)| old == &new_bytes)
+-                                                .unwrap_or(false)
+-                                        };
+-                                        if is_same {
+-                                            if cached_source {
+-                                                if let Ok(file) = std::fs::File::options().write(true).open(&cache_path) {
+-                                                    let _ = file.set_modified(std::time::SystemTime::now());
+-                                                }
+-                                            }
+-                                            continue;
+-                                        }
+-                                        if let Err(e) = vp_rule::provider::load_payload_bytes(
+-                                            &new_bytes, behavior, None,
+-                                        ) {
+-                                            warn!(
+-                                                "rule-provider {name} 定时拉取内容校验未通过: {e}"
+-                                            );
+-                                            continue;
+-                                        }
+-                                        if let Some(parent) = cache_path.parent() {
+-                                            let _ = tokio::fs::create_dir_all(parent).await;
+-                                        }
+-                                        let pending = cache_path.with_extension("rules.pending");
+-                                        if tokio::fs::write(&pending, &new_bytes).await.is_ok() {
+-                                            let _ = tokio::fs::rename(&pending, &cache_path).await;
+-                                        }
+-                                        providers_state
+-                                            .write()
+-                                            .unwrap()
+-                                            .insert(name.clone(), (behavior, new_bytes));
+-
+-                                        let providers_guard = providers_state.read().unwrap();
+-                                        let is_known = |t: &str| {
+-                                            known.iter().any(|k| k == t) || vp_config::is_builtin(t)
+-                                        };
+-                                        let env = CompileEnv {
+-                                            is_known_target: &is_known,
+-                                            geosite: &geosite,
+-                                            geoip: &geoip,
+-                                            asn: &asn,
+-                                            providers: &providers_guard,
+-                                            sub_rules: &sub_rules,
+-                                        };
+-                                        match vp_rule::compile(&rules_spec, &env) {
+-                                            Ok(new_rules) => {
+-                                                let cur_router = router_handle.current();
+-                                                let new_router =
+-                                                    cur_router.clone_with_rules(new_rules);
+-                                                router_handle.swap(new_router);
+-                                                info!(
+-                                                    "rule-provider {name} 定时刷新完成，规则引擎已平滑替换"
+-                                                );
+-                                            }
+-                                            Err(errs) => {
+-                                                warn!(
+-                                                    "rule-provider {name} 规则重编译失败: {errs:?}"
+-                                                );
+-                                            }
+-                                        }
+-                                    }
+-                                    Ok(Err(e)) => {
+-                                        warn!("rule-provider {name} 定时拉取失败: {e}");
+-                                    }
+-                                    Err(e) => {
+-                                        warn!("rule-provider {name} 任务异常: {e}");
+-                                    }
+-                                }
+-                            }
+-                        });
++            let providers_state: ProviderState = Arc::new(RwLock::new(providers.clone()));
++            let (ev_tx, mut ev_rx) =
++                tokio::sync::mpsc::unbounded_channel::<ProviderRefreshEvent>();
++            spawn_provider_fetchers(cfg.clone(), &providers, &base_dir, ev_tx);
++            let router_handle = router_handle.clone();
++            let providers_state = providers_state.clone();
++            let rules_spec = cfg.rules.clone();
++            let sub_rules = cfg.sub_rules.clone();
++            let known = known.clone();
++            let geosite = geosite.clone();
++            let geoip = geoip.clone();
++            let asn = asn.clone();
++            tokio::spawn(async move {
++                // 同一时段的多份更新合并窗口：等首批结果后最多再等这么久
++                const COALESCE: std::time::Duration = std::time::Duration::from_millis(200);
++                while let Some(first) = ev_rx.recv().await {
++                    let mut batch = vec![first];
++                    loop {
++                        match tokio::time::timeout(COALESCE, ev_rx.recv()).await {
++                            Ok(Some(ev)) => batch.push(ev),
++                            Ok(None) => break,
++                            Err(_) => break,
++                        }
++                    }
++                    apply_provider_batch(
++                        &batch,
++                        &providers_state,
++                        &router_handle,
++                        &rules_spec,
++                        &sub_rules,
++                        &known,
++                        &geosite,
++                        &geoip,
++                        &asn,
++                    )
++                    .await;
++                    if ev_rx.is_closed() {
++                        break;
+                     }
+                 }
+-            }
++            });
+         }
+ 
+         // 入站
+@@ -2494,17 +2414,23 @@ fn is_source_cache(path: &Path) -> bool {
+         .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+ }
+ 
+-fn read_rule_cache(path: &Path, behavior: vp_rule::provider::Behavior) -> Option<Vec<u8>> {
++/// 读缓存并一次性解析成可共享的规则集：解析只做这一遍，
++/// 后续校验、编译、热更新都复用同一个 `Arc<ProviderPayload>`。
++/// 返回 `(已解析规则集, 原始字节)`，字节仅用于内容比对与落盘。
++fn read_rule_cache(
++    path: &Path,
++    behavior: vp_rule::provider::Behavior,
++) -> Option<(vp_rule::provider::RuleSet, Vec<u8>)> {
+     if !is_source_cache(path) { return None; }
+     let start = std::time::Instant::now();
+     let bytes = std::fs::read(path).ok()?;
+     CACHE_READ_US.fetch_add(start.elapsed().as_micros() as i64, Relaxed);
+     if bytes.is_empty() { return None; }
+     let start = std::time::Instant::now();
+-    let valid = vp_rule::provider::load_payload_bytes(&bytes, behavior, None).is_ok();
++    // 缓存内容按严格口径校验：损坏/截断的缓存视为未命中，重新拉取而不是静默丢行
++    let parsed = vp_rule::provider::RuleSet::parse(&bytes, behavior, None);
+     CACHE_PARSE_US.fetch_add(start.elapsed().as_micros() as i64, Relaxed);
+-    if !valid { return None; }
+-    Some(bytes)
++    parsed.ok().map(|set| (set, bytes))
+ }
+ 
+ #[test]
+@@ -2515,7 +2441,12 @@ fn startup_cache_requires_a_source_key_and_valid_rules() {
+     let behavior = vp_rule::provider::Behavior::Domain;
+     let rules = b"payload:\n  - 'example.com'\n";
+     std::fs::write(&path, rules).unwrap();
+-    assert_eq!(read_rule_cache(&path, behavior).unwrap().as_slice(), rules);
++    let (set, bytes) = read_rule_cache(&path, behavior).unwrap();
++    assert_eq!(bytes.as_slice(), rules);
++    match &*set.payload {
++        vp_rule::provider::ProviderPayload::Domain(d) => assert!(d.matches("example.com")),
++        _ => panic!("应为 domain 规则集"),
++    }
+     std::fs::write(&path, b"").unwrap();
+     assert!(read_rule_cache(&path, behavior).is_none());
+     assert!(!is_source_cache(&dir.join("old.rules")));
+@@ -2523,10 +2454,287 @@ fn startup_cache_requires_a_source_key_and_valid_rules() {
+     std::fs::remove_dir(dir).unwrap();
+ }
+ 
++#[test]
++fn cache_with_broken_classical_ip_line_is_not_reused() {
++    let dir = std::env::temp_dir().join(format!("vp-rules-broken-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let path = dir.join(format!("source-{}.rules", "b".repeat(64)));
++    // 截断的 IP-CIDR 行：严格口径下整份缓存应视为无效（走重新拉取），不能静默丢行后复用
++    std::fs::write(&path, b"IP-CIDR,1.2.3.4/33\nDOMAIN-SUFFIX,example.com\n").unwrap();
++    assert!(
++        read_rule_cache(&path, vp_rule::provider::Behavior::Classical).is_none(),
++        "损坏的 classical 缓存不能被当作命中"
++    );
++    std::fs::write(&path, b"IP-CIDR,10.0.0.0/8\nDOMAIN-SUFFIX,example.com\n").unwrap();
++    assert!(read_rule_cache(&path, vp_rule::provider::Behavior::Classical).is_some());
++    std::fs::remove_file(path).unwrap();
++    std::fs::remove_dir(dir).unwrap();
++}
++
++/// 已加载的规则集条目：解析结果（`Arc` 共享）、原始字节、缓存位置与刷新计划。
++#[derive(Clone)]
++struct ProviderEntry {
++    set: vp_rule::provider::RuleSet,
++    bytes: Arc<Vec<u8>>,
++    cache_path: PathBuf,
++    /// 远程 provider 的刷新间隔（秒）；0 = 不刷新
++    interval: u64,
++    /// 启动时按缓存文件年龄算出的"已过秒数"，用于错峰首次刷新
++    age_secs: u64,
++}
++
++type ProviderState = Arc<RwLock<HashMap<String, ProviderEntry>>>;
++
++/// name → 已解析规则集（编译期只共享 Arc，不重新解析）
++fn provider_map(entries: &HashMap<String, ProviderEntry>) -> vp_rule::provider::ProviderMap {
++    entries
++        .iter()
++        .map(|(name, entry)| (name.clone(), entry.set.clone()))
++        .collect()
++}
++
++/// 后台刷新事件：某个 provider 抓到新内容（已解析好）。
++struct ProviderRefreshEvent {
++    name: String,
++    fetched: std::result::Result<(vp_rule::provider::RuleSet, Vec<u8>), String>,
++}
++
++/// 每个远程 provider 一个轻量抓取任务：只做下载 + 解析，不做编译。
++fn spawn_provider_fetchers(
++    cfg: vp_config::Config,
++    loaded: &HashMap<String, ProviderEntry>,
++    base_dir: &Path,
++    tx: tokio::sync::mpsc::UnboundedSender<ProviderRefreshEvent>,
++) {
++    for (name, p) in &cfg.rule_providers {
++        let Some(ref url) = p.url else { continue };
++        let Some(entry) = loaded.get(name) else { continue };
++        if entry.interval == 0 {
++            continue;
++        }
++        let behavior = entry.set.behavior;
++        let name = name.clone();
++        let url = url.clone();
++        let cache_path = entry.cache_path.clone();
++        let interval = entry.interval;
++        let age = entry.age_secs;
++        let tx = tx.clone();
++        let _ = base_dir;
++        tokio::spawn(async move {
++            // 沿用配置的刷新周期，跨重连保留剩余时间（错峰启动）
++            let delay = std::time::Duration::from_secs(interval.saturating_sub(age).max(1));
++            let mut ticker = tokio::time::interval_at(
++                tokio::time::Instant::now() + delay,
++                std::time::Duration::from_secs(interval.max(1)),
++            );
++            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++            loop {
++                ticker.tick().await;
++                let u = url.clone();
++                let res = tokio::task::spawn_blocking(move || {
++                    fetch_rule_source(&u, crate::consts::USER_AGENT_RULE_PROVIDER, behavior)
++                })
++                .await;
++                let fetched = match res {
++                    Ok(Ok(bytes)) => {
++                        // 先解析一次；校验通过才上报（解析结果直接复用，不再重复解析）
++                        match vp_rule::provider::RuleSet::parse(&bytes, behavior, None) {
++                            Ok(set) => Ok((set, bytes)),
++                            Err(e) => Err(format!("内容校验未通过: {e}")),
++                        }
++                    }
++                    Ok(Err(e)) => Err(e),
++                    Err(e) => Err(format!("任务异常: {e}")),
++                };
++                let _ = &cache_path;
++                if tx
++                    .send(ProviderRefreshEvent {
++                        name: name.clone(),
++                        fetched,
++                    })
++                    .is_err()
++                {
++                    break;
++                }
++            }
++        });
++    }
++}
++
++/// 用给定的规则集表编译一次全量路由（后台线程执行；编译失败返回 None 并告警）。
++#[allow(clippy::too_many_arguments)]
++async fn compile_with_providers(
++    rules_spec: &[String],
++    sub_rules: &HashMap<String, Vec<String>>,
++    known: &std::collections::HashSet<String>,
++    geosite: &Option<GeoSiteDb>,
++    geoip: &Option<vp_rule::GeoIpDb>,
++    asn: &Option<vp_rule::AsnDb>,
++    providers: vp_rule::provider::ProviderMap,
++) -> Option<vp_rule::RuleEngine> {
++    let rules_spec = rules_spec.to_vec();
++    let sub_rules = sub_rules.clone();
++    let known = known.clone();
++    let geosite = geosite.clone();
++    let geoip = geoip.clone();
++    let asn = asn.clone();
++    let compiled = tokio::task::spawn_blocking(move || {
++        let is_known = |t: &str| known.contains(t) || vp_config::is_builtin(t);
++        let env = CompileEnv {
++            is_known_target: &is_known,
++            geosite: &geosite,
++            geoip: &geoip,
++            asn: &asn,
++            providers: &providers,
++            sub_rules: &sub_rules,
++        };
++        vp_rule::compile(&rules_spec, &env)
++    })
++    .await;
++    match compiled {
++        Ok(Ok(rules)) => Some(rules),
++        Ok(Err(errs)) => {
++            warn!("规则重编译失败，整批沿用旧规则: {errs:?}");
++            None
++        }
++        Err(e) => {
++            warn!("规则重编译任务异常，整批沿用旧规则: {e}");
++            None
++        }
++    }
++}
++
++/// 合并窗口内的一批刷新结果：全部校验与编译成功后才一次替换路由（#11）。
++#[allow(clippy::too_many_arguments)]
++async fn apply_provider_batch(
++    batch: &[ProviderRefreshEvent],
++    providers_state: &ProviderState,
++    router_handle: &Arc<RouterHandle>,
++    rules_spec: &[String],
++    sub_rules: &HashMap<String, Vec<String>>,
++    known: &std::collections::HashSet<String>,
++    geosite: &Option<GeoSiteDb>,
++    geoip: &Option<vp_rule::GeoIpDb>,
++    asn: &Option<vp_rule::AsnDb>,
++) {
++    // 1. 收集真正变化的条目；相同内容只刷新缓存文件时间（保留 TTL 语义）
++    let mut changed: Vec<(String, vp_rule::provider::RuleSet, Vec<u8>, PathBuf)> = Vec::new();
++    for ev in batch {
++        let fetched = match &ev.fetched {
++            Ok(v) => v,
++            Err(e) => {
++                warn!("rule-provider {} 定时拉取失败，沿用旧规则: {e}", ev.name);
++                continue;
++            }
++        };
++        let (set, bytes) = fetched;
++        let (is_same, cache_path) = {
++            let guard = providers_state.read().unwrap();
++            match guard.get(&ev.name) {
++                Some(old) => (
++                    old.bytes.as_slice() == bytes.as_slice(),
++                    old.cache_path.clone(),
++                ),
++                None => continue,
++            }
++        };
++        if is_same {
++            if let Ok(file) = std::fs::File::options().write(true).open(&cache_path) {
++                let _ = file.set_modified(std::time::SystemTime::now());
++            }
++            continue;
++        }
++        changed.push((ev.name.clone(), set.clone(), bytes.clone(), cache_path));
++    }
++    if changed.is_empty() {
++        return;
++    }
++
++    // 2. 候选新状态：只替换变化的那几份，其余共享旧 Arc
++    let candidate_map: vp_rule::provider::ProviderMap = {
++        let guard = providers_state.read().unwrap();
++        let mut map = provider_map(&guard);
++        for (name, set, _, _) in &changed {
++            map.insert(name.clone(), set.clone());
++        }
++        map
++    };
++
++    // 3. 后台线程编译一次全量路由（只解析变化项，已解析对象共享）
++    let Some(new_rules) = compile_with_providers(
++        rules_spec,
++        sub_rules,
++        known,
++        geosite,
++        geoip,
++        asn,
++        candidate_map,
++    )
++    .await
++    else {
++        return;
++    };
++
++    // 4. 缓存先落盘；写成功的条目才更新内存成功状态
++    let total = changed.len();
++    let mut committed: Vec<String> = Vec::new();
++    for (name, set, bytes, cache_path) in changed {
++        if let Some(parent) = cache_path.parent() {
++            let _ = tokio::fs::create_dir_all(parent).await;
++        }
++        let pending = cache_path.with_extension("rules.pending");
++        let written = tokio::fs::write(&pending, &bytes).await.is_ok()
++            && tokio::fs::rename(&pending, &cache_path).await.is_ok();
++        if !written {
++            warn!("rule-provider {name} 缓存写入失败，保留旧规则");
++            continue;
++        }
++        let mut guard = providers_state.write().unwrap();
++        if let Some(entry) = guard.get_mut(&name) {
++            entry.set = set;
++            entry.bytes = Arc::new(bytes);
++        }
++        committed.push(name);
++    }
++    if committed.is_empty() {
++        return;
++    }
++
++    // 5. 一次替换路由（平滑）：只有真正落盘生效的条目才进路由
++    let rules = if committed.len() == total {
++        new_rules
++    } else {
++        // 有缓存写失败的条目：按 providers_state 里实际提交的规则集重建再编译一次，
++        // 避免写盘失败的新规则先进了路由（磁盘/内存不一致）
++        warn!("部分 rule-provider 缓存写入失败，按已落盘条目重新编译");
++        let remaining = provider_map(&providers_state.read().unwrap());
++        let Some(rules) = compile_with_providers(
++            rules_spec,
++            sub_rules,
++            known,
++            geosite,
++            geoip,
++            asn,
++            remaining,
++        )
++        .await
++        else {
++            return;
++        };
++        rules
++    };
++    let cur_router = router_handle.current();
++    router_handle.swap(cur_router.clone_with_rules(rules));
++    info!(
++        "rule-provider 批量刷新完成（{} 项）：规则引擎已平滑替换",
++        committed.len()
++    );
++}
++
+ async fn load_providers(
+     cfg: &vp_config::Config,
+     base_dir: &Path,
+-) -> Result<HashMap<String, (vp_rule::provider::Behavior, Vec<u8>)>> {
++) -> Result<HashMap<String, ProviderEntry>> {
+     let mut out = HashMap::new();
+     let started = std::time::Instant::now();
+     let mut loads = cfg.rule_providers.iter().map(|(name, p)| async move {
+@@ -2543,16 +2751,42 @@ async fn load_providers(
+             .as_ref()
+             .map(|p| base_dir.join(p))
+             .unwrap_or_else(|| base_dir.join(".cache").join(format!("{name}.txt")));
++        let cached_source = p
++            .path
++            .as_ref()
++            .is_some_and(|path| is_source_cache(Path::new(path)));
++        let interval = rule_refresh_seconds(p.interval, cached_source);
++        let age_secs = if cached_source {
++            std::fs::metadata(&cache_path)
++                .and_then(|m| m.modified())
++                .ok()
++                .and_then(|m| m.elapsed().ok())
++                .map(|age| age.as_secs())
++                .unwrap_or(0)
++        } else {
++            0
++        };
++
++        let entry_for = |set, bytes: Vec<u8>| ProviderEntry {
++            set,
++            bytes: Arc::new(bytes),
++            cache_path: cache_path.clone(),
++            interval,
++            age_secs,
++        };
+ 
+-        let bytes = if let Some(ref url) = p.url {
++        // 1. 读缓存并一次性解析：命中即直接复用解析结果，不再走第二遍解析（#10）
++        if p.url.is_some() {
++            if let Some((set, raw)) = read_rule_cache(&cache_path, behavior) {
++                RULE_CACHE_HITS.fetch_add(1, Relaxed);
++                return Ok((name.clone(), entry_for(set, raw)));
++            }
++        }
++
++        let (set, raw) = if let Some(ref url) = p.url {
+             if public_rule_cdn(url).is_some() {
+                 MIRROR_SOURCES.fetch_add(1, Relaxed);
+             }
+-            // Only app-managed paths are keyed by URL, name, behavior and format.
+-            if let Some(bytes) = read_rule_cache(&cache_path, behavior) {
+-                RULE_CACHE_HITS.fetch_add(1, Relaxed);
+-                return Ok((name.clone(), (behavior, bytes)));
+-            }
+             RULE_FETCHES.fetch_add(1, Relaxed);
+             let u = url.clone();
+             let res = tokio::task::spawn_blocking(move || {
+@@ -2561,45 +2795,56 @@ async fn load_providers(
+             .await
+             .map_err(|e| Error::Config(format!("拉取任务失败: {e}")))?;
+             match res {
+-                Ok(t) if vp_rule::provider::load_payload_bytes(&t, behavior, None).is_ok() => {
+-                    if let Some(parent) = cache_path.parent() {
+-                        let _ = std::fs::create_dir_all(parent);
+-                    }
+-                    let pending = cache_path.with_extension("rules.pending");
+-                    if std::fs::write(&pending, &t).is_ok() {
+-                        let _ = std::fs::rename(&pending, &cache_path);
++                Ok(t) => match vp_rule::provider::RuleSet::parse(&t, behavior, None) {
++                    Ok(set) => {
++                        if let Some(parent) = cache_path.parent() {
++                            let _ = std::fs::create_dir_all(parent);
++                        }
++                        let pending = cache_path.with_extension("rules.pending");
++                        if std::fs::write(&pending, &t).is_ok() {
++                            let _ = std::fs::rename(&pending, &cache_path);
++                        }
++                        info!("rule-provider {name:?} 在线拉取成功并已写入缓存");
++                        (set, t)
+                     }
+-                    info!("rule-provider {name:?} 在线拉取成功并已写入缓存");
+-                    t
+-                }
+-                other => {
+-                    let err_msg = match other {
+-                        Ok(_) => "在线拉取内容格式校验未通过".to_string(),
+-                        Err(e) => e,
+-                    };
++                    Err(e) => return Err(Error::Config(format!(
++                        "rule-provider {name:?} 在线拉取内容校验未通过: {e}"
++                    ))),
++                },
++                Err(e) => {
+                     // A keyed cache reaching this branch already failed validation.
+                     if !is_source_cache(&cache_path) && cache_path.exists() {
+                         warn!(
+-                            "rule-provider {name:?} 在线拉取失败 ({err_msg})，降级使用本地缓存: {}",
++                            "rule-provider {name:?} 在线拉取失败 ({e})，降级使用本地缓存: {}",
+                             cache_path.display()
+                         );
+-                        std::fs::read(&cache_path).map_err(|e| {
+-                            Error::Config(format!("rule-provider {name:?} 缓存读取失败: {e}"))
+-                        })?
++                        let raw = std::fs::read(&cache_path).map_err(|err| {
++                            Error::Config(format!("rule-provider {name:?} 缓存读取失败: {err}"))
++                        })?;
++                        let set = vp_rule::provider::RuleSet::parse(&raw, behavior, None)
++                            .map_err(|err| {
++                                Error::Config(format!(
++                                    "rule-provider {name:?} 缓存解析失败: {err}"
++                                ))
++                            })?;
++                        (set, raw)
+                     } else {
+                         return Err(Error::Config(format!(
+-                            "rule-provider {name:?} 在线拉取失败且无可用本地缓存: {err_msg}"
++                            "rule-provider {name:?} 在线拉取失败且无可用本地缓存: {e}"
+                         )));
+                     }
+                 }
+             }
+         } else {
+-            // 本地文件读取
+-            std::fs::read(&cache_path)
+-                .map_err(|e| Error::Config(format!("rule-provider {name:?} 读取失败: {e}")))?
++            // 本地文件读取：解析一次，之后编译 / 刷新都共享这个不可变对象
++            let raw = std::fs::read(&cache_path)
++                .map_err(|e| Error::Config(format!("rule-provider {name:?} 读取失败: {e}")))?;
++            let set = vp_rule::provider::RuleSet::parse_lenient(&raw, behavior)
++                .map_err(|e| Error::Config(format!("rule-provider {name:?} 解析失败: {e}")))?;
++            (set, raw)
+         };
+ 
+-        Ok::<_, Error>((name.clone(), (behavior, bytes)))
++        Ok::<_, Error>((name.clone(), entry_for(set, raw)))
+     });
+     // Bound memory and network concurrency. Never race writers to the same path.
+     let mut paths = std::collections::HashSet::new();
+diff --git a/crates/vp-rule/src/dsl/eval.rs b/crates/vp-rule/src/dsl/eval.rs
+index 6af911c..1d4b5db 100644
+--- a/crates/vp-rule/src/dsl/eval.rs
++++ b/crates/vp-rule/src/dsl/eval.rs
+@@ -715,9 +715,8 @@ mod tests {
+     use std::collections::HashMap;
+ 
+     fn empty_env<'a>(known: &'a (dyn Fn(&str) -> bool + Send + Sync)) -> CompileEnv<'a> {
+-        static PROVIDERS: std::sync::LazyLock<
+-            HashMap<String, (crate::provider::Behavior, Vec<u8>)>,
+-        > = std::sync::LazyLock::new(HashMap::new);
++        static PROVIDERS: std::sync::LazyLock<crate::provider::ProviderMap> =
++            std::sync::LazyLock::new(crate::provider::ProviderMap::new);
+         static SUB_RULES: std::sync::LazyLock<HashMap<String, Vec<String>>> =
+             std::sync::LazyLock::new(HashMap::new);
+         CompileEnv {
+diff --git a/crates/vp-rule/src/lib.rs b/crates/vp-rule/src/lib.rs
+index 209f4d0..9946136 100644
+--- a/crates/vp-rule/src/lib.rs
++++ b/crates/vp-rule/src/lib.rs
+@@ -417,8 +417,8 @@ pub struct CompileEnv<'a> {
+     pub geoip: &'a Option<geoip::GeoIpDb>,
+     #[cfg(feature = "geoip")]
+     pub asn: &'a Option<asn::AsnDb>,
+-    /// rule provider：name → (behavior, 载荷字节数据或文本)
+-    pub providers: &'a HashMap<String, (provider::Behavior, Vec<u8>)>,
++    /// rule provider：name → 已解析规则集（加载阶段解析一次，编译期只共享 Arc）
++    pub providers: &'a provider::ProviderMap,
+     /// 子规则定义
+     pub sub_rules: &'a HashMap<String, Vec<String>>,
+ }
+@@ -743,7 +743,7 @@ fn compile_classical_line(line: &str, env: &CompileEnv) -> Result<Option<(Matche
+         return Err(format!("classical 规则集内不支持 {ty}"));
+     }
+     // 逻辑规则里嵌套的 RULE-SET 同样禁止：providers 置空，防止规则集互相引用无限递归
+-    let no_providers = HashMap::new();
++    let no_providers = provider::ProviderMap::new();
+     let env = &CompileEnv {
+         providers: &no_providers,
+         ..*env
+@@ -917,16 +917,17 @@ fn parse_matcher(
+             Ok(Matcher::Network(n))
+         }
+         "RULE-SET" => {
+-            let (behavior, bytes) = env
++            let set = env
+                 .providers
+                 .get(payload)
+-                .ok_or_else(|| format!("RULE-SET {payload:?} 未在 rule-providers 中定义"))?;
+-            let loaded = provider::load_payload_bytes(bytes, *behavior, Some(env))
++                .ok_or_else(|| format!("RULE-SET {payload:?} 未在 rule-providers 中定义"))?
++                .materialize(env)
+                 .map_err(|e| format!("RULE-SET {payload:?} 加载失败: {e}"))?;
+-            Ok(match loaded {
+-                provider::ProviderPayload::Domain(d) => Matcher::RuleSetDomain(Arc::from(d)),
+-                provider::ProviderPayload::Ip(s) => Matcher::RuleSetIp(Arc::from(s)),
+-                provider::ProviderPayload::Classical(c) => Matcher::RuleSetClassical(Arc::from(c)),
++            // 已解析对象直接共享：同一份规则集被多条 RULE-SET 引用也只解析过一次
++            Ok(match &*set.payload {
++                provider::ProviderPayload::Domain(d) => Matcher::RuleSetDomain(d.clone()),
++                provider::ProviderPayload::Ip(s) => Matcher::RuleSetIp(s.clone()),
++                provider::ProviderPayload::Classical(c) => Matcher::RuleSetClassical(c.clone()),
+             })
+         }
+         "EXPR" | "CEL" => {
+@@ -1098,7 +1099,7 @@ mod tests {
+         static GEOIP: Option<geoip::GeoIpDb> = None;
+         #[cfg(feature = "geoip")]
+         static ASN: Option<asn::AsnDb> = None;
+-        static PROVIDERS: std::sync::OnceLock<HashMap<String, (provider::Behavior, Vec<u8>)>> =
++        static PROVIDERS: std::sync::OnceLock<provider::ProviderMap> =
+             std::sync::OnceLock::new();
+         let sub = SUB.get_or_init(|| {
+             let mut m = HashMap::new();
+@@ -1112,7 +1113,7 @@ mod tests {
+             geoip: &GEOIP,
+             #[cfg(feature = "geoip")]
+             asn: &ASN,
+-            providers: PROVIDERS.get_or_init(HashMap::new),
++            providers: PROVIDERS.get_or_init(provider::ProviderMap::new),
+             sub_rules: sub,
+         }
+     }
+@@ -1506,13 +1507,15 @@ mod tests {
+ 
+     #[test]
+     fn rule_set_provider() {
+-        let mut providers = HashMap::new();
++        let mut providers = provider::ProviderMap::new();
+         providers.insert(
+             "myset".to_string(),
+-            (
++            provider::RuleSet::parse(
++                "+.gg.com\ndomain:only.com\n".as_bytes(),
+                 provider::Behavior::Domain,
+-                "+.gg.com\ndomain:only.com\n".as_bytes().to_vec(),
+-            ),
++                None,
++            )
++            .unwrap(),
+         );
+         let env = CompileEnv {
+             is_known_target: &|t| matches!(t, "DIRECT" | "PROXY"),
+@@ -1572,17 +1575,19 @@ mod tests {
+             "NOT,(())",
+         ]
+         .join("\n");
+-        let mut providers = HashMap::new();
++        let mut providers = provider::ProviderMap::new();
+         providers.insert(
+             "cls".to_string(),
+-            (provider::Behavior::Classical, classical.into_bytes()),
++            provider::RuleSet::parse_lenient(classical.as_bytes(), provider::Behavior::Classical)
++                .unwrap(),
+         );
+         providers.insert(
+             "cls-ip".to_string(),
+-            (
++            provider::RuleSet::parse_lenient(
++                "IP-CIDR,1.0.0.0/8\n".as_bytes(),
+                 provider::Behavior::Classical,
+-                "IP-CIDR,1.0.0.0/8\n".as_bytes().to_vec(),
+-            ),
++            )
++            .unwrap(),
+         );
+         let env = CompileEnv {
+             is_known_target: &|t| matches!(t, "DIRECT" | "PROXY"),
+diff --git a/crates/vp-rule/src/mrs.rs b/crates/vp-rule/src/mrs.rs
+index d18a3ed..a6c3590 100644
+--- a/crates/vp-rule/src/mrs.rs
++++ b/crates/vp-rule/src/mrs.rs
+@@ -10,6 +10,8 @@
+ //!   - Domain: Version 1 + leaves uint64 数组 + labelBitmap uint64 数组 + labels 字节序列 (Succinct Trie)
+ //!   - IPCIDR: Version 1 + 范围总数 int64 + (16 字节 From, 16 字节 To) IP 范围数组
+ 
++use std::sync::Arc;
++
+ use crate::domain::DomainTrie;
+ use crate::ipset::IpIntervalSetBuilder;
+ use crate::provider::{DomainSet, ProviderPayload};
+@@ -100,7 +102,7 @@ pub fn parse_mrs(data: &[u8]) -> Result<ProviderPayload, String> {
+             for s in suffixes {
+                 trie.insert_suffix_all(&s);
+             }
+-            Ok(ProviderPayload::Domain(Box::new(DomainSet {
++            Ok(ProviderPayload::Domain(Arc::new(DomainSet {
+                 trie,
+                 keywords: Vec::new(),
+             })))
+@@ -108,7 +110,7 @@ pub fn parse_mrs(data: &[u8]) -> Result<ProviderPayload, String> {
+         MrsBehavior::IpCidr => {
+             let mut builder = IpIntervalSetBuilder::new();
+             parse_ipcidr_set_bin(payload, &mut builder)?;
+-            Ok(ProviderPayload::Ip(Box::new(builder.build())))
++            Ok(ProviderPayload::Ip(Arc::new(builder.build())))
+         }
+         MrsBehavior::Classical => {
+             // 对齐 mihomo 官方：暂无 classical mrs，若有则报错提示
+diff --git a/crates/vp-rule/src/provider.rs b/crates/vp-rule/src/provider.rs
+index a87f459..68fa743 100644
+--- a/crates/vp-rule/src/provider.rs
++++ b/crates/vp-rule/src/provider.rs
+@@ -1,5 +1,7 @@
+ //! RULE-SET 加载：mihomo 生态文本/ YAML 两种 format，domain / ipcidr / classical 三种 behavior。
+ 
++use std::sync::Arc;
++
+ use crate::domain::DomainTrie;
+ use crate::ipset::IpIntervalSetBuilder;
+ use crate::{CompileEnv, MatchCtx, Matcher};
+@@ -22,12 +24,61 @@ impl Behavior {
+     }
+ }
+ 
+-/// 解析后的 provider 载荷
++/// 已解析的规则集：解析一次后由 `Arc` 共享，编译/热更新/多次 RULE-SET 引用都不再重新解析。
++#[derive(Clone)]
++pub struct RuleSet {
++    pub behavior: Behavior,
++    pub payload: Arc<ProviderPayload>,
++}
++
++/// 规则集表：name → 已解析规则集（解析一次，编译期只取 Arc 引用）。
++pub type ProviderMap = std::collections::HashMap<String, RuleSet>;
++
++impl RuleSet {
++    /// 解析字节流并固化为可共享的规则集（每次加载只解析这一遍）。
++    pub fn parse(
++        data: &[u8],
++        behavior: Behavior,
++        env: Option<&CompileEnv>,
++    ) -> Result<RuleSet, String> {
++        Ok(RuleSet {
++            behavior,
++            payload: Arc::new(load_payload_bytes(data, behavior, env)?),
++        })
++    }
++
++    /// 宽松解析：文本层坏行按 mihomo 语义跳过（不因单行废掉整份规则集），
++    /// 需要规则引擎环境的 classical 行留原文，编译期 `materialize` 补编译。
++    pub fn parse_lenient(data: &[u8], behavior: Behavior) -> Result<RuleSet, String> {
++        Ok(RuleSet {
++            behavior,
++            payload: Arc::new(load_payload_lenient(data, behavior)?),
++        })
++    }
++
++    /// classical 规则集里极少数需要规则引擎环境才能编译的行（PROCESS/REGEX/PORT/逻辑…）
++    /// 在解析阶段没有 env 时先留原文，编译阶段在这里补编译一次；
++    /// 域名/IP 集合（解析大头）直接复用，不再重新解析。
++    pub fn materialize(&self, env: &CompileEnv) -> Result<RuleSet, String> {
++        let ProviderPayload::Classical(c) = &*self.payload else {
++            return Ok(self.clone());
++        };
++        c.materialize(env).map(|c| RuleSet {
++            behavior: self.behavior,
++            payload: Arc::new(ProviderPayload::Classical(Arc::new(c))),
++        })
++    }
++}
++
++/// 解析后的 provider 载荷。
++///
++/// 内部用 `Arc`：一份规则集只解析一次，规则编译/热更新/多次 RULE-SET 引用
++/// 都共享同一个不可变对象，既不再重复解析，也不重复占用内存。
+ pub enum ProviderPayload {
+-    Domain(Box<DomainSet>),
+-    Ip(Box<crate::ipset::IpIntervalSet>),
++    Domain(Arc<DomainSet>),
++    Ip(Arc<crate::ipset::IpIntervalSet>),
+     /// classical：支持全部顶层规则类型（RULE-SET / SUB-RULE / MATCH 除外，对齐 mihomo）
+-    Classical(Box<ClassicalSet>),
++    Classical(Arc<ClassicalSet>),
+ }
+ 
+ pub struct DomainSet {
+@@ -56,9 +107,11 @@ impl DomainSet {
+ /// 高频类型（DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR）并入共享集合，
+ /// 保证十万级规则集的内存与匹配速度；其余类型由规则引擎逐行编译进 `rest`。
+ pub struct ClassicalSet {
+-    pub domains: DomainSet,
+-    pub ips: crate::ipset::IpIntervalSet,
++    pub domains: Arc<DomainSet>,
++    pub ips: Arc<crate::ipset::IpIntervalSet>,
+     pub rest: Vec<Matcher>,
++    /// 解析阶段缺 env 时留下的 rest 原文（编译期补编译），正常情况下为空
++    rest_lines: Vec<String>,
+     /// 是否有未带 no-resolve 的目标 IP 类规则（决定路由器是否惰性解析 DNS）
+     needs_ip: bool,
+ }
+@@ -75,6 +128,40 @@ impl ClassicalSet {
+     pub fn needs_dst_ip(&self) -> bool {
+         self.needs_ip
+     }
++
++    /// 用规则引擎环境补编译 rest 行；域名/IP 集合共享 Arc 不复制
++    fn materialize(&self, env: &CompileEnv) -> Result<ClassicalSet, String> {
++        if self.rest_lines.is_empty() {
++            return Ok(ClassicalSet {
++                domains: self.domains.clone(),
++                ips: self.ips.clone(),
++                rest: self.rest.clone(),
++                rest_lines: Vec::new(),
++                needs_ip: self.needs_ip,
++            });
++        }
++        let mut rest = self.rest.clone();
++        let mut needs_ip = self.needs_ip;
++        for line in &self.rest_lines {
++            match crate::compile_classical_line(line, env) {
++                Ok(Some((m, no_resolve))) => {
++                    needs_ip |= !no_resolve && m.needs_dst_ip();
++                    rest.push(m);
++                }
++                Ok(None) => {}
++                Err(e) => {
++                    tracing::warn!("classical 规则集跳过无法解析的行 {line:?}: {e}");
++                }
++            }
++        }
++        Ok(ClassicalSet {
++            domains: self.domains.clone(),
++            ips: self.ips.clone(),
++            rest,
++            rest_lines: Vec::new(),
++            needs_ip,
++        })
++    }
+ }
+ 
+ /// 通过零拷贝内存映射 (memmap2) 直接加载规则集文件并反序列化
+@@ -107,6 +194,21 @@ pub fn load_payload_bytes(
+     data: &[u8],
+     behavior: Behavior,
+     env: Option<&CompileEnv>,
++) -> Result<ProviderPayload, String> {
++    load_payload_inner(data, behavior, env, env.is_none())
++}
++
++/// 加载期解析：与 `load_payload_bytes(env=None)` 的区别是 classical 坏行只跳过、不报错，
++/// 且把需要规则引擎环境的行留原文，等编译阶段补编译（解析只做一次）。
++pub fn load_payload_lenient(data: &[u8], behavior: Behavior) -> Result<ProviderPayload, String> {
++    load_payload_inner(data, behavior, None, false)
++}
++
++fn load_payload_inner(
++    data: &[u8],
++    behavior: Behavior,
++    env: Option<&CompileEnv>,
++    strict_classical_ip: bool,
+ ) -> Result<ProviderPayload, String> {
+     // 1. 优先探测二进制格式
+     if data.starts_with(&crate::consts::MRS_MAGIC) || data.starts_with(&crate::consts::ZSTD_MAGIC) {
+@@ -126,7 +228,7 @@ pub fn load_payload_bytes(
+             for line in lines {
+                 insert_domain_line(&mut trie, &mut keywords, &line);
+             }
+-            Ok(ProviderPayload::Domain(Box::new(DomainSet {
++            Ok(ProviderPayload::Domain(Arc::new(DomainSet {
+                 trie,
+                 keywords,
+             })))
+@@ -137,7 +239,7 @@ pub fn load_payload_bytes(
+                 let cidr = line.split(',').next().unwrap_or("").trim();
+                 b.insert_cidr(cidr)?;
+             }
+-            Ok(ProviderPayload::Ip(Box::new(b.build())))
++            Ok(ProviderPayload::Ip(Arc::new(b.build())))
+         }
+         Behavior::Classical => {
+             let mut domains = DomainSet {
+@@ -146,6 +248,7 @@ pub fn load_payload_bytes(
+             };
+             let mut ips = IpIntervalSetBuilder::new();
+             let mut rest = Vec::new();
++            let mut rest_lines = Vec::new();
+             let mut needs_ip = false;
+             // 同 mihomo：单行无法解析只告警跳过，不让整个规则集失效
+             let skip = |line: &str, e: &str| {
+@@ -169,11 +272,15 @@ pub fn load_payload_bytes(
+                     "IP-CIDR" | "IP-CIDR6" => match ips.insert_cidr(payload) {
+                         Ok(()) => needs_ip |= !parts.any(|p| p.eq_ignore_ascii_case("no-resolve")),
+                         // 拉取校验（env = None）保持严格：宁可保留旧缓存，也不用可能截断的新内容
+-                        Err(e) if env.is_none() => return Err(format!("{line:?}: {e}")),
++                        Err(e) if strict_classical_ip => return Err(format!("{line:?}: {e}")),
+                         Err(e) => skip(&line, &e),
+                     },
+                     _ => {
+-                        let Some(env) = env else { continue };
++                        let Some(env) = env else {
++                            // 缺 env 时只留原文，编译阶段 materialize 补编译
++                            rest_lines.push(line);
++                            continue;
++                        };
+                         match crate::compile_classical_line(&line, env) {
+                             Ok(Some((m, no_resolve))) => {
+                                 needs_ip |= !no_resolve && m.needs_dst_ip();
+@@ -185,10 +292,11 @@ pub fn load_payload_bytes(
+                     }
+                 }
+             }
+-            Ok(ProviderPayload::Classical(Box::new(ClassicalSet {
+-                domains,
+-                ips: ips.build(),
++            Ok(ProviderPayload::Classical(Arc::new(ClassicalSet {
++                domains: Arc::new(domains),
++                ips: Arc::new(ips.build()),
+                 rest,
++                rest_lines,
+                 needs_ip,
+             })))
+         }
+@@ -260,6 +368,57 @@ pub fn parse_port_range(s: &str) -> Result<(u16, u16), String> {
+ mod tests {
+     use super::*;
+ 
++    /// #10：同一份已解析规则集被多条 RULE-SET 引用时共享同一个 Arc（既不重解析也不重复占内存）
++    #[test]
++    fn parsed_ruleset_is_shared_across_references() {
++        let set = RuleSet::parse_lenient(
++            b"DOMAIN-SUFFIX,example.com\nDOMAIN-SUFFIX,ads.example.net\n",
++            Behavior::Domain,
++        )
++        .unwrap();
++        let shared = set.clone();
++        assert!(Arc::ptr_eq(&set.payload, &shared.payload));
++        // 解析一次后重复取用不再产生新的载荷对象
++        let again = shared.clone();
++        assert!(Arc::ptr_eq(&set.payload, &again.payload));
++    }
++
++    /// #10：classical 规则集在编译期补编译 rest 行，域名/IP 集合共享不复制
++    #[test]
++    fn classical_materialize_compiles_deferred_lines() {
++        let set = RuleSet::parse_lenient(
++            b"DOMAIN-SUFFIX,github.com\nDST-PORT,8000-8100\nIP-CIDR,8.8.8.0/24\n",
++            Behavior::Classical,
++        )
++        .unwrap();
++        // 解析期缺 env：端口这类行留原文，未编译进 rest
++        let ProviderPayload::Classical(before) = &*set.payload else {
++            panic!()
++        };
++        assert!(before.rest.is_empty(), "解析期不该编译需要 env 的行");
++
++        let env = CompileEnv {
++            is_known_target: &|_| true,
++            geosite: &None,
++            #[cfg(feature = "geoip")]
++            geoip: &None,
++            #[cfg(feature = "geoip")]
++            asn: &None,
++            providers: &ProviderMap::new(),
++            sub_rules: &std::collections::HashMap::new(),
++        };
++        let materialized = set.materialize(&env).unwrap();
++        let ProviderPayload::Classical(after) = &*materialized.payload else {
++            panic!()
++        };
++        assert_eq!(after.rest.len(), 1, "端口行应在编译期补齐");
++        assert!(
++            Arc::ptr_eq(&before.domains, &after.domains),
++            "域名集合应共享同一个对象，不重新解析"
++        );
++        assert!(Arc::ptr_eq(&before.ips, &after.ips), "IP 集合同样共享");
++    }
++
+     #[test]
+     fn domain_list_syntax() {
+         let text = "+.google.com\n.facebook.net\n# comment\nkeyword:taobao\ndomain:exact.com\n";
+diff --git a/crates/vp-rule/src/srs.rs b/crates/vp-rule/src/srs.rs
+index 9634ab1..4e35e46 100644
+--- a/crates/vp-rule/src/srs.rs
++++ b/crates/vp-rule/src/srs.rs
+@@ -15,6 +15,8 @@ use std::io::Read;
+ use flate2::read::ZlibDecoder;
+ 
+ pub use crate::consts::*;
++use std::sync::Arc;
++
+ use crate::domain::DomainTrie;
+ use crate::ipset::IpIntervalSetBuilder;
+ use crate::mrs::checked_succinct_keys;
+@@ -90,9 +92,9 @@ pub fn parse_srs(data: &[u8]) -> Result<ProviderPayload, String> {
+ 
+     // 根据提取到的特征返回对应 Payload
+     if has_ip && !has_domain {
+-        Ok(ProviderPayload::Ip(Box::new(ip_builder.build())))
++        Ok(ProviderPayload::Ip(Arc::new(ip_builder.build())))
+     } else {
+-        Ok(ProviderPayload::Domain(Box::new(DomainSet {
++        Ok(ProviderPayload::Domain(Arc::new(DomainSet {
+             trie,
+             keywords,
+         })))

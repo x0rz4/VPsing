@@ -1,0 +1,1100 @@
+diff --git a/crates/vp-app/src/api/configs.rs b/crates/vp-app/src/api/configs.rs
+index e836b6e..7eb1ce6 100644
+--- a/crates/vp-app/src/api/configs.rs
++++ b/crates/vp-app/src/api/configs.rs
+@@ -43,6 +43,7 @@ pub(crate) async fn handle_configs_get(
+         }
+     }
+     let dns_st = st.dns_status.read().unwrap().clone();
++    let revision = st.config_meta.read().unwrap().as_ref().and_then(|m| m.revision);
+     let restart_fields = st.restart_required_fields.read().unwrap().clone();
+     // 轻量健康检查字段：宿主按需读取即可判断"内核活着但数据面已经不动了"，
+     // 不需要持续探测，也不会因为单个测试网址不通就判定 VPN 失效。
+@@ -50,6 +51,7 @@ pub(crate) async fn handle_configs_get(
+     let idle_seconds = st.stats.idle_seconds();
+     let active_connections = st.stats.snapshot().connections;
+     let exit_outbound = router.effective_outbound_name();
++    let tun_dns = tun_st.running && tun_st.dns_hijack;
+     reply(
+         stream,
+         200,
+@@ -58,6 +60,8 @@ pub(crate) async fn handle_configs_get(
+             "mode": format!("{:?}", router.mode()).to_lowercase(),
+             "tun": tun_st,
+             "dns": dns_st,
++            "tun_dns": tun_dns,
++            "runtime_revision": revision,
+             "restart_required": !restart_fields.is_empty(),
+             "restart_required_fields": restart_fields,
+             "last_forward_ms": last_forward_ms,
+diff --git a/crates/vp-app/src/lib.rs b/crates/vp-app/src/lib.rs
+index d925cd8..8709a7b 100644
+--- a/crates/vp-app/src/lib.rs
++++ b/crates/vp-app/src/lib.rs
+@@ -22,6 +22,9 @@ use vp_rule::{CompileEnv, geosite::GeoSiteDb};
+
+ type StartRefresh = Box<dyn FnOnce(std::sync::Weak<RouterHandle>) -> tokio::task::JoinHandle<()> + Send>;
+
++type ProxySpec = (String, PathBuf, u64, Option<String>);
++type ProxyJobs = HashMap<String, (ProxySpec, tokio::task::AbortHandle)>;
++
+ /// 后台定时刷新任务（rule-provider / proxy-provider）的句柄登记处。
+ ///
+ /// 以前这些任务是 fire-and-forget 的 detached task：热重载换掉配置后，
+@@ -36,7 +39,10 @@ type StartRefresh = Box<dyn FnOnce(std::sync::Weak<RouterHandle>) -> tokio::task
+ #[derive(Clone, Default)]
+ pub struct BackgroundTasks {
+     rule_handles: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+-    proxy_handles: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
++    proxy_handles: Arc<std::sync::Mutex<ProxyJobs>>,
++    owner: Arc<std::sync::OnceLock<std::sync::Weak<App>>>,
++    reload: Arc<tokio::sync::Mutex<()>>,
++    persister: Arc<std::sync::Mutex<Option<vp_dns::FakeIpPersister>>>,
+ }
+
+ impl BackgroundTasks {
+@@ -44,14 +50,6 @@ impl BackgroundTasks {
+         Self::default()
+     }
+
+-    /// 登记 proxy-provider 定时刷新任务（跨热重载存活）。
+-    pub fn register_proxy(&self, handle: &tokio::task::JoinHandle<()>) {
+-        self.proxy_handles
+-            .lock()
+-            .unwrap()
+-            .push(handle.abort_handle());
+-    }
+-
+     /// 登记当前这一代 rule-provider 刷新任务。
+     pub fn register_rule_refresh(&self, handles: Vec<tokio::task::AbortHandle>) {
+         if handles.is_empty() {
+@@ -81,7 +79,7 @@ impl BackgroundTasks {
+             let mut guard = self.proxy_handles.lock().unwrap();
+             std::mem::take(&mut *guard)
+         };
+-        for handle in handles {
++        for (_, (_, handle)) in handles {
+             handle.abort();
+         }
+     }
+@@ -100,7 +98,7 @@ impl BackgroundTasks {
+             .lock()
+             .unwrap()
+             .iter()
+-            .filter(|h| !h.is_finished())
++            .filter(|(_, (_, h))| !h.is_finished())
+             .count()
+     }
+
+@@ -177,6 +175,7 @@ impl Router for RouterHandle {
+
+ #[derive(Debug, Clone)]
+ pub struct ConfigMeta {
++    pub revision: Option<u64>,
+     pub path: Option<std::path::PathBuf>,
+     pub text: String,
+     pub fmt: Format,
+@@ -593,8 +592,6 @@ pub struct App {
+     pub user_manager: Arc<vp_core::UserManager>,
+     /// 内核级 UDP 端口重定向守卫（RAII 自动管理 iptables/ip6tables 规则）
+     pub port_redirect_guards: Arc<RwLock<Vec<vp_tun::port_redirect::IptablesPortRedirectGuard>>>,
+-    /// Fake-IP 持久化守护者（异步防抖落盘与优雅关机）
+-    pub fakeip_persister: Option<Arc<vp_dns::FakeIpPersister>>,
+     /// 后台定时刷新任务（rule-provider / proxy-provider）：热重载时 refresh 换代
+     pub background_tasks: BackgroundTasks,
+ }
+@@ -723,6 +720,11 @@ impl App {
+     }
+
+     pub async fn reload(&self) -> Result<()> {
++        let _lock = self.background_tasks.reload.lock().await;
++        self.reload_locked().await
++    }
++
++    async fn reload_locked(&self) -> Result<()> {
+         let meta = self
+             .config_meta
+             .read()
+@@ -752,7 +754,7 @@ impl App {
+             restart_required_fields: &self.restart_required_fields,
+             background_tasks: &self.background_tasks,
+         };
+-        commit_reload(&ctx, meta.path, &new_text, new_fmt, new_dir).await?;
++        commit_reload_locked(&ctx, meta.path, &new_text, new_fmt, new_dir).await?;
+         info!("配置已平滑热重载");
+         Ok(())
+     }
+@@ -875,8 +877,34 @@ pub(crate) async fn commit_reload(
+     new_fmt: Format,
+     new_dir: PathBuf,
+ ) -> Result<Vec<String>> {
+-    let new_app = Box::pin(App::assemble_for_reload(new_text, new_fmt, &new_dir)).await?;
++    let _lock = target.background_tasks.reload.lock().await;
++    commit_reload_locked(target, path, new_text, new_fmt, new_dir).await
++}
++
++// Correlate a lost Android reload acknowledgement without exposing config contents.
++fn client_revision(text: &str) -> Option<u64> {
++    #[derive(serde::Deserialize)]
++    struct Header {
++        runtime_revision: u64,
++    }
++    serde_json::from_str::<Header>(text).ok().map(|h| h.runtime_revision)
++}
++
++async fn commit_reload_locked(
++    target: &ReloadTarget<'_>,
++    path: Option<PathBuf>,
++    new_text: &str,
++    new_fmt: Format,
++    new_dir: PathBuf,
++) -> Result<Vec<String>> {
+     let new_cfg = parse_config_for_fmt(new_text, new_fmt)?;
++    if let Err(errs) = vp_config::validate::validate(&new_cfg) {
++        return Err(Error::Config(errs.join("\n")));
++    }
++    let old_pool = target.dns_handle.snapshot().fake_ip;
++    let new_app = Box::pin(App::assemble_cfg(
++        new_cfg.clone(), new_dir.clone(), false, None, old_pool.clone(),
++    )).await?;
+
+     sync_tun_state(
+         target.tun_runtime,
+@@ -902,6 +930,18 @@ pub(crate) async fn commit_reload(
+     };
+
+     let new_dns_snap = new_app.dns_handle.snapshot();
++    let same_pool = match (&old_pool, &new_dns_snap.fake_ip) {
++        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
++        (None, None) => true,
++        _ => false,
++    };
++    if !same_pool {
++        let mut writer = target.background_tasks.persister.lock().unwrap();
++        writer.take();
++        *writer = new_dns_snap.fake_ip.as_ref().map(|pool| {
++            vp_dns::FakeIpPersister::start((**pool).clone(), new_dir.join(".cache/fakeip.bin"))
++        });
++    }
+     // 热重载把 Fake-IP 关掉时，全局池必须一并清掉：否则其它入站仍会按全局池
+     // 把虚拟 IP 反查成域名，等于设置没生效。
+     vp_dns::set_global_fake_ip_pool(new_dns_snap.fake_ip.clone());
+@@ -916,7 +956,7 @@ pub(crate) async fn commit_reload(
+     vp_transport::tls::set_global_resolver(new_dns_snap.resolver);
+     // 旧配置那一代的 rule-provider 刷新任务必须停掉：它们拿着旧 rules_spec /
+     // 旧 providers / 旧 geosite，继续跑会把旧规则 swap 进刚换上的新 Router。
+-    // 只清 rule-provider：proxy-provider 的刷新任务要跨热重载继续跑。
++    // 代理源任务在发布配置后按名称及配置差异更新。
+     target.background_tasks.abort_rule_refresh();
+     {
+         // An old batch must never publish its rules into the reloaded router.
+@@ -950,11 +990,15 @@ pub(crate) async fn commit_reload(
+     }
+
+     *target.config_meta.write().unwrap() = Some(ConfigMeta {
++        revision: client_revision(new_text),
+         path,
+         text: new_text.to_string(),
+         fmt: new_fmt,
+         base_dir: new_dir,
+     });
++    if let Some(app) = target.background_tasks.owner.get().and_then(|w| w.upgrade()) {
++        app.start_background_tasks();
++    }
+     Ok(restart_fields)
+ }
+
+@@ -984,7 +1028,7 @@ impl App {
+                 errs.join("\n  - ")
+             )));
+         }
+-        let app = Self::assemble_cfg(cfg, base_dir.to_path_buf(), start_listeners, None).await?;
++        let app = Self::assemble_cfg(cfg, base_dir.to_path_buf(), start_listeners, None, None).await?;
+         if start_listeners {
+             app.start_background_tasks();
+         }
+@@ -1013,12 +1057,13 @@ impl App {
+             )));
+         }
+         let meta = ConfigMeta {
++            revision: client_revision(&text),
+             path: config_path,
+             text,
+             fmt,
+             base_dir: base_dir.clone(),
+         };
+-        Self::assemble_cfg(cfg, base_dir, start_listeners, Some(meta)).await
++        Self::assemble_cfg(cfg, base_dir, start_listeners, Some(meta), None).await
+     }
+
+     async fn assemble_cfg(
+@@ -1026,6 +1071,7 @@ impl App {
+         base_dir: PathBuf,
+         start_listeners: bool,
+         initial_meta: Option<ConfigMeta>,
++        prior_pool: Option<Arc<vp_dns::FakeIpPool>>,
+     ) -> Result<Arc<App>> {
+         let t_start = std::time::Instant::now();
+         RULE_LOAD_MS.store(-2, Relaxed);
+@@ -1089,23 +1135,22 @@ impl App {
+                 .as_deref()
+                 .or_else(|| cfg.tun.as_ref().map(|t| t.fake_ip_range.as_str()))
+                 .unwrap_or("198.18.0.0/16");
+-            vp_dns::FakeIpPool::new(range).map(Arc::new)
++            let next = vp_dns::FakeIpPool::new(range)
++                .ok_or_else(|| Error::Config("invalid fake-ip range".into()))?;
++            Some(prior_pool.filter(|old| old.same_range(&next)).unwrap_or_else(|| Arc::new(next)))
+         } else {
+             None
+         };
+-        if start_listeners && global_fake_pool.is_some() {
++        if start_listeners {
+             vp_dns::set_global_fake_ip_pool(global_fake_pool.clone());
+         }
+
+-        let fakeip_persister = if let Some(ref pool) = global_fake_pool {
+-            let fakeip_path = base_dir.join(".cache").join("fakeip.bin");
+-            Some(Arc::new(vp_dns::FakeIpPersister::start(
+-                (**pool).clone(),
+-                fakeip_path,
+-            )))
+-        } else {
+-            None
+-        };
++        let background_tasks = BackgroundTasks::new();
++        if start_listeners && let Some(ref pool) = global_fake_pool {
++            *background_tasks.persister.lock().unwrap() = Some(
++                vp_dns::FakeIpPersister::start((**pool).clone(), base_dir.join(".cache/fakeip.bin"))
++            );
++        }
+
+         // 解析静态 hosts 映射表
+         let mut hosts_map: HashMap<String, Vec<std::net::IpAddr>> = HashMap::new();
+@@ -1314,7 +1359,6 @@ impl App {
+         // 各 provider 只负责按自身上报间隔抓取并投递结果，由单个协调任务在短窗口内
+         // 合并成一批：只解析变化的规则集、只编译一次、全部成功后一次替换路由。
+         // 句柄统一登记在 background_tasks，热重载时整代换代（abort 旧的再重建）。
+-        let background_tasks = BackgroundTasks::new();
+         if providers.values().any(|p| p.interval > 0) {
+             let sources = cfg.rule_providers.clone();
+             let providers_state: ProviderState = Arc::new(RwLock::new(providers));
+@@ -1673,7 +1717,6 @@ impl App {
+             restart_required_fields,
+             user_manager,
+             port_redirect_guards: Arc::new(RwLock::new(port_redirect_guards)),
+-            fakeip_persister,
+             background_tasks,
+         };
+         Ok(Arc::new(app))
+@@ -1776,11 +1819,14 @@ impl App {
+             Some(m) => m,
+             None => return,
+         };
+-        let cfg: vp_config::Config = match vp_config::parse(&meta.text, meta.fmt) {
++        let cfg = match parse_config_for_fmt(&meta.text, meta.fmt) {
+             Ok(c) => c,
+             Err(_) => return,
+         };
+         let app_weak = Arc::downgrade(self);
++        let _ = self.background_tasks.owner.set(app_weak.clone());
++        let mut jobs = self.background_tasks.proxy_handles.lock().unwrap();
++        let mut keep = std::collections::HashSet::new();
+         for (name, p) in cfg.proxy_providers {
+             if let Some(url) = p.url {
+                 let interval = p.interval.unwrap_or(0);
+@@ -1794,6 +1840,13 @@ impl App {
+                         .unwrap_or_else(|| {
+                             meta.base_dir.join(".cache").join(format!("{name}.yaml"))
+                         });
++                    let spec = (url.clone(), cache_path.clone(), interval, filter.clone());
++                    keep.insert(name.clone());
++                    if jobs.get(&name).is_some_and(|(old, h)| old == &spec && !h.is_finished()) {
++                        continue;
++                    }
++                    if let Some((_, old)) = jobs.remove(&name) { old.abort(); }
++                    let job_name = name.clone();
+                     let app_weak = app_weak.clone();
+
+                     let handle = tokio::spawn(async move {
+@@ -1820,6 +1873,12 @@ impl App {
+                                         warn!("proxy-provider {name} 定时拉取内容校验未通过: {e}");
+                                         continue;
+                                     }
++                                    // A removed job waiting here is cancelled before it can publish.
++                                    let _guard = app.background_tasks.reload.lock().await;
++                                    if !app.background_tasks.proxy_handles.lock().unwrap()
++                                        .get(&name).is_some_and(|(_, h)| h.id() == tokio::task::id()) {
++                                        break;
++                                    }
+                                     let is_unchanged = tokio::fs::read_to_string(&cache_path)
+                                         .await
+                                         .ok()
+@@ -1834,8 +1893,11 @@ impl App {
+                                     if let Some(parent) = cache_path.parent() {
+                                         let _ = tokio::fs::create_dir_all(parent).await;
+                                     }
+-                                    let _ = tokio::fs::write(&cache_path, &new_text).await;
+-                                    if let Err(e) = app.reload().await {
++                                    if let Err(e) = tokio::fs::write(&cache_path, &new_text).await {
++                                        warn!("proxy-provider {name} cache write failed: {e}");
++                                        continue;
++                                    }
++                                    if let Err(e) = app.reload_locked().await {
+                                         warn!("proxy-provider {name} 重载失败: {e}");
+                                     } else {
+                                         info!(
+@@ -1848,10 +1910,15 @@ impl App {
+                             }
+                         }
+                     });
+-                    self.background_tasks.register_proxy(&handle);
++                    jobs.insert(job_name, (spec, handle.abort_handle()));
+                 }
+             }
+         }
++        jobs.retain(|name, (_, task)| {
++            if keep.contains(name) { return true; }
++            task.abort();
++            false
++        });
+     }
+ }
+
+diff --git a/crates/vp-app/tests/proxy_reload.rs b/crates/vp-app/tests/proxy_reload.rs
+new file mode 100644
+index 0000000..0b78ea0
+--- /dev/null
++++ b/crates/vp-app/tests/proxy_reload.rs
+@@ -0,0 +1,83 @@
++use vp_app::App;
++use vp_config::Format;
++#[tokio::test]
++async fn removed_proxy_provider_stops_fetching() {
++    let dir = std::env::temp_dir().join(format!("vpcore_proxy_bg_{}", std::process::id()));
++    let _ = std::fs::create_dir_all(&dir);
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let reads = hits.clone();
++    tokio::spawn(async move {
++        loop {
++            let Ok((mut client, _)) = listener.accept().await else {
++                break;
++            };
++            let reads = reads.clone();
++            tokio::spawn(async move {
++                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
++                let mut first = String::new();
++                {
++                    let mut lines = BufReader::new(&mut client).lines();
++                    while let Ok(Some(line)) = lines.next_line().await {
++                        if line.is_empty() {
++                            break;
++                        }
++                        if first.is_empty() {
++                            first = line;
++                        }
++                    }
++                }
++                // 同一个本地服务器按路径分别给 rule-provider 与 proxy-provider 供内容
++                let body = if first.contains("/pp1") {
++                    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    "proxies:\n  - {name: NodeA, type: socks5, server: 127.0.0.1, port: 1080}\n"
++                } else {
++                    "payload:\n  - '+.example.com'\n"
++                };
++                let reply = format!(
++                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++                    body.len()
++                );
++                let _ = client.write_all(reply.as_bytes()).await;
++            });
++        }
++    });
++    let cfg = format!(
++        r#"
++mixed-port: 0
++proxies: []
++proxy-providers:
++  pp1:
++    type: http
++    url: http://{addr}/pp1
++    path: pp1.yaml
++    interval: 1
++proxy-groups:
++  - {{name: PROXY, type: select, use: [pp1]}}
++rules: ['MATCH,PROXY']
++rule-providers:
++  p1:
++    type: http
++    behavior: domain
++    url: http://{addr}/p1
++    path: source-0000000000000000000000000000000000000000000000000000000000000000.rules
++    interval: 1
++"#
++    );
++    let app = App::start(&cfg, Format::Yaml, &dir, true)
++        .await
++        .unwrap();
++    assert_eq!(app.background_tasks.rule_refresh_len(), 1);
++    assert_eq!(app.background_tasks.live_proxy_refresh_len(), 1);
++
++    app.reload_with_text("mixed-port: 0\nmode: rule\nrules: ['MATCH,DIRECT']\n")
++        .await
++        .unwrap();
++    assert_eq!(app.background_tasks.live_proxy_refresh_len(), 0);
++    let before = hits.load(std::sync::atomic::Ordering::Relaxed);
++    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
++    let after = hits.load(std::sync::atomic::Ordering::Relaxed);
++    let _ = std::fs::remove_dir_all(&dir);
++    assert_eq!(after, before, "removed proxy provider still requested");
++}
+diff --git a/crates/vp-app/tests/runtime_pool.rs b/crates/vp-app/tests/runtime_pool.rs
+new file mode 100644
+index 0000000..d39bc71
+--- /dev/null
++++ b/crates/vp-app/tests/runtime_pool.rs
+@@ -0,0 +1,53 @@
++use std::sync::Arc;
++use vp_app::App;
++use vp_config::Format;
++
++#[tokio::test]
++async fn live_pool_and_default_outbound() {
++    let dir = std::env::temp_dir().join(format!("vp_pool_{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let cfg = "mixed-port: 0
++dns: {enhanced-mode: fake-ip, fake-ip-range: 198.18.0.0/16}
++proxy-groups:
++  - {name: INNER, type: select, proxies: [DIRECT]}
++  - {name: PROXY, type: select, proxies: [INNER]}
++rules: ['MATCH,PROXY']";
++    let app = App::start(cfg, Format::Yaml, &dir, true).await.unwrap();
++    assert_eq!(
++        app.router.current().effective_outbound_name().as_deref(),
++        Some("DIRECT")
++    );
++    let pool = || app.dns_handle.snapshot().fake_ip.unwrap();
++    let old = pool();
++    let ip = old.allocate("example.test").unwrap();
++    app.reload_with_text(cfg).await.unwrap();
++    assert!(Arc::ptr_eq(&pool(), &old));
++    assert_eq!(pool().reverse(ip.into()).as_deref(), Some("example.test"));
++    app.reload_with_text(&cfg.replace("198.18.", "198.19."))
++        .await
++        .unwrap();
++    assert!(!pool().contains(ip.into()));
++    assert!(Arc::ptr_eq(
++        &pool(),
++        &vp_dns::get_global_fake_ip_pool().unwrap()
++    ));
++    app.reload_with_text("mixed-port: 0\nrules: ['MATCH,DIRECT']")
++        .await
++        .unwrap();
++    assert!(app.dns_handle.snapshot().fake_ip.is_none());
++    assert!(vp_dns::get_global_fake_ip_pool().is_none());
++    app.reload_with_text(r#"{"mixed-port":0,"runtime_revision":1234,"rules":["MATCH,DIRECT"]}"#)
++        .await
++        .unwrap();
++    assert_eq!(
++        app.config_meta.read().unwrap().as_ref().unwrap().revision,
++        Some(1234)
++    );
++    assert!(app.reload_with_text("invalid: [").await.is_err());
++    assert_eq!(
++        app.config_meta.read().unwrap().as_ref().unwrap().revision,
++        Some(1234)
++    );
++    drop(app);
++    let _ = std::fs::remove_dir_all(dir);
++}
+diff --git a/crates/vp-common/src/error.rs b/crates/vp-common/src/error.rs
+index e17653e..972ba21 100644
+--- a/crates/vp-common/src/error.rs
++++ b/crates/vp-common/src/error.rs
+@@ -13,6 +13,8 @@ pub enum Error {
+     Config(String),
+     /// DNS 解析失败
+     Dns(String),
++    /// Upstream DNS response without addresses (0 means NODATA).
++    DnsCode(u8),
+     /// 不支持的能力
+     Unsupported(String),
+     /// 插件错误
+@@ -29,6 +31,7 @@ impl fmt::Display for Error {
+             Error::Proto(m) => write!(f, "protocol: {m}"),
+             Error::ProtoMsg(m) => write!(f, "protocol: {m}"),
+             Error::Config(m) => write!(f, "config: {m}"),
++            Error::DnsCode(code) => write!(f, "dns: RCODE {code}"),
+             Error::Dns(m) => write!(f, "dns: {m}"),
+             Error::Unsupported(m) => write!(f, "unsupported: {m}"),
+             Error::Plugin(m) => write!(f, "plugin: {m}"),
+diff --git a/crates/vp-core/src/tunnel.rs b/crates/vp-core/src/tunnel.rs
+index e94126b..ff6e481 100644
+--- a/crates/vp-core/src/tunnel.rs
++++ b/crates/vp-core/src/tunnel.rs
+@@ -103,7 +103,7 @@ async fn drain_side(
+ struct CountWrite<'a, S: ?Sized> {
+     inner: &'a mut S,
+     counter: &'a AtomicU64,
+-    global: Option<&'a AtomicU64>,
++    global: Option<(&'a Stats, bool)>,
+ }
+
+ impl<S: AsyncRead + ?Sized + Unpin> AsyncRead for CountWrite<'_, S> {
+@@ -126,8 +126,8 @@ impl<S: AsyncWrite + ?Sized + Unpin> AsyncWrite for CountWrite<'_, S> {
+         let result = Pin::new(&mut *this.inner).poll_write(cx, buf);
+         if let Poll::Ready(Ok(n)) = result {
+             this.counter.fetch_add(n as u64, Ordering::Relaxed);
+-            if let Some(global) = this.global {
+-                global.fetch_add(n as u64, Ordering::Relaxed);
++            if let Some((stats, download)) = this.global {
++                if download { stats.add_down(n as u64); } else { stats.add_up(n as u64); }
+             }
+         }
+         result
+@@ -315,12 +315,12 @@ pub async fn relay(
+         let client = CountWrite {
+             inner: &mut left,
+             counter: &down,
+-            global: hook.stats.as_ref().map(|s| &s.download),
++            global: hook.stats.as_deref().map(|s| (s, true)),
+         };
+         let remote = CountWrite {
+             inner: &mut right,
+             counter: &up,
+-            global: hook.stats.as_ref().map(|s| &s.upload),
++            global: hook.stats.as_deref().map(|s| (s, false)),
+         };
+         let (cr, cw) = tokio::io::split(client);
+         let (rr, rw) = tokio::io::split(remote);
+@@ -612,6 +612,7 @@ mod tests {
+             let mut buf = [0; 64];
+             server.read_exact(&mut buf).await.unwrap();
+             assert_eq!(stats.snapshot().upload, 64);
++            assert!(stats.idle_seconds().is_some());
+             assert_eq!(stats.snapshot().download, 0);
+             server.read_exact(&mut buf[..63]).await.unwrap();
+             server.write_all(&[2; 17]).await.unwrap();
+diff --git a/crates/vp-dns/src/fakeip.rs b/crates/vp-dns/src/fakeip.rs
+index 09f9895..6e7fdf8 100644
+--- a/crates/vp-dns/src/fakeip.rs
++++ b/crates/vp-dns/src/fakeip.rs
+@@ -65,6 +65,10 @@ impl FakeIpPool {
+         })
+     }
+
++    pub fn same_range(&self, other: &Self) -> bool {
++        self.base == other.base && self.size == other.size
++    }
++
+     pub fn contains(&self, ip: IpAddr) -> bool {
+         match ip {
+             IpAddr::V4(v4) => {
+@@ -309,6 +313,7 @@ pub struct FakeIpPersister {
+     pool: FakeIpPool,
+     path: PathBuf,
+     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
++    stopped: std::sync::Arc<std::sync::Mutex<bool>>,
+ }
+
+ impl FakeIpPersister {
+@@ -316,6 +321,8 @@ impl FakeIpPersister {
+     pub fn start(pool: FakeIpPool, path: PathBuf) -> Self {
+         let _ = pool.load_from_file(&path);
+         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
++        let stopped = std::sync::Arc::new(std::sync::Mutex::new(false));
++        let stopping = stopped.clone();
+         let pool_clone = pool.clone();
+         let path_clone = path.clone();
+
+@@ -324,12 +331,11 @@ impl FakeIpPersister {
+             loop {
+                 tokio::select! {
+                     _ = interval.tick() => {
++                        let guard = stopping.lock().unwrap();
++                        if *guard { break; }
+                         let _ = pool_clone.save_to_file(&path_clone);
+                     }
+-                    _ = &mut stop_rx => {
+-                        let _ = pool_clone.save_to_file(&path_clone);
+-                        break;
+-                    }
++                    _ = &mut stop_rx => break,
+                 }
+             }
+         });
+@@ -338,6 +344,7 @@ impl FakeIpPersister {
+             pool,
+             path,
+             stop_tx: Some(stop_tx),
++            stopped,
+         }
+     }
+
+@@ -349,6 +356,8 @@ impl FakeIpPersister {
+
+ impl Drop for FakeIpPersister {
+     fn drop(&mut self) {
++        // Fence in-flight writes before a new pool takes ownership of this path.
++        *self.stopped.lock().unwrap() = true;
+         if let Some(tx) = self.stop_tx.take() {
+             let _ = tx.send(());
+         }
+diff --git a/crates/vp-dns/src/lib.rs b/crates/vp-dns/src/lib.rs
+index ae6902d..ddc9884 100644
+--- a/crates/vp-dns/src/lib.rs
++++ b/crates/vp-dns/src/lib.rs
+@@ -911,6 +911,15 @@ impl Resolver {
+     }
+
+     pub async fn resolve_domain(&self, domain: &str, ipv6: bool) -> Result<Arc<Vec<IpAddr>>> {
++        self.resolve_inner(domain, ipv6, false).await
++    }
++
++    /// A TUN query must never fall back to the OS resolver routed through this TUN.
++    pub async fn resolve_tun(&self, domain: &str, ipv6: bool) -> Result<Arc<Vec<IpAddr>>> {
++        self.resolve_inner(domain, ipv6, true).await
++    }
++
++    async fn resolve_inner(&self, domain: &str, ipv6: bool, tun: bool) -> Result<Arc<Vec<IpAddr>>> {
+         if let Some(ips) = self.lookup_hosts(domain, ipv6) {
+             return Ok(ips);
+         }
+@@ -925,12 +934,17 @@ impl Resolver {
+                     return match &e.ips {
+                         Some(ips) => Ok(ips.clone()),
+                         // 负缓存命中：域名确认不存在，直接快速失败防穿透
++                        None if tun => Err(Error::DnsCode(3)),
+                         None => Err(Error::Dns(format!("域名 {domain} 不存在（负缓存）"))),
+                     };
+                 }
+                 // RFC 8767 stale-while-revalidate：刚过期（<60s）先交付旧缓存零延迟建连，
+                 // 同时后台静默刷新；刷新失败保留旧值，下次继续 SWR
+-                if age < ttl + STALE_WINDOW {
++                // The background shortcut bypasses policy/filter routing and may call
++                // the OS resolver. Revalidate these entries through the full pipeline.
++                if !tun && self.policies.is_empty() && self.fallback_filter.is_none()
++                    && age < ttl + STALE_WINDOW
++                {
+                     if let Some(ips) = &e.ips {
+                         let stale = ips.clone();
+                         self.spawn_stale_refresh(key, domain.to_string(), ipv6);
+@@ -943,7 +957,7 @@ impl Resolver {
+         // 1. Policy 路由检查：nameserver-policy 优先专有分流
+         for rule in &self.policies {
+             if rule.trie.is_match(domain) || rule.geosite.iter().any(|s| s.matches(domain)) {
+-                if let Ok(ips) = Box::pin(rule.resolver.resolve_domain(domain, ipv6)).await {
++                if let Ok(ips) = Box::pin(rule.resolver.resolve_inner(domain, ipv6, tun)).await {
+                     if !ips.is_empty() {
+                         self.cache_store(key, ips.clone(), MIN_TTL);
+                         return Ok(ips);
+@@ -974,7 +988,9 @@ impl Resolver {
+         }
+
+         // 3. 主 DNS 解析
+-        let primary_res = if self.servers.is_empty() {
++        let primary_res = if tun && self.servers.is_empty() {
++            Err(Error::DnsCode(2))
++        } else if self.servers.is_empty() {
+             Self::system_lookup(domain).await.map(|ips| Resolved {
+                 ips: ips.to_vec(),
+                 min_ttl: MIN_TTL,
+@@ -1003,6 +1019,7 @@ impl Resolver {
+                     }
+                     None => {
+                         self.cache_store_negative(key);
++                        if tun { return Err(Error::DnsCode(3)); }
+                         return Err(Error::Dns(format!("域名 {domain} 不存在 (NXDOMAIN)")));
+                     }
+                 }
+@@ -1068,6 +1085,7 @@ impl Resolver {
+                             Arc::new(f.ips)
+                         }
+                         _ => {
++                            if tun { return Err(e); }
+                             // 主 DNS 与 fallback 均未查得有效 IP，平滑降级系统解析
+                             if let Ok(sys_ips) = Self::system_lookup(domain).await {
+                                 if !sys_ips.is_empty() {
+@@ -1080,6 +1098,8 @@ impl Resolver {
+                             }
+                         }
+                     }
++                } else if tun {
++                    return Err(e);
+                 } else if let Ok(sys_ips) = Self::system_lookup(domain).await {
+                     if !sys_ips.is_empty() {
+                         sys_ips
+@@ -1305,7 +1325,7 @@ impl Resolver {
+         if servers.len() == 1 {
+             return match query_server(&servers[0], domain, qtype, bootstrap).await {
+                 Ok(r) if !r.ips.is_empty() || r.nxdomain => Ok(r),
+-                Ok(_) => Err(Error::Dns(format!("域名 {domain} 无 {qtype:?} 记录"))),
++                Ok(_) => Err(Error::DnsCode(0)),
+                 Err(e) => Err(e),
+             };
+         }
+@@ -1326,10 +1346,10 @@ impl Resolver {
+             match res {
+                 Ok((idx, Ok(r))) if !r.ips.is_empty() => merged.push((idx, r)),
+                 Ok((_, Ok(r))) if r.nxdomain => {
+-                    last_err = Some(Error::Dns(format!("域名 {domain} 不存在 (NXDOMAIN)")))
++                    last_err = Some(Error::DnsCode(3))
+                 }
+                 Ok((_, Ok(_))) => {
+-                    last_err = Some(Error::Dns(format!("域名 {domain} 无 {qtype:?} 记录")))
++                    last_err = Some(Error::DnsCode(0))
+                 }
+                 Ok((_, Err(e))) => last_err = Some(e),
+                 Err(e) => last_err = Some(Error::Dns(format!("DNS 任务失败: {e}"))),
+@@ -1624,7 +1644,7 @@ async fn query_server(
+             });
+         }
+         if msg.rcode != 0 {
+-            return Err(Error::Dns(format!("DNS 错误码 {}", msg.rcode)));
++            return Err(Error::DnsCode(msg.rcode as u8));
+         }
+         let ips = wire::extract_ips(&msg, qtype.code());
+         if !ips.is_empty() {
+@@ -2436,6 +2456,8 @@ mod tests {
+             None,
+         );
+
++        let tun = resolver.resolve_tun("tun.google.com", false).await.unwrap();
++        assert_eq!(tun[0].to_string(), "8.8.8.8");
+         // 匹配 policy 的域名解析到 8.8.8.8
+         let google_ips = resolver
+             .resolve_domain("www.google.com", false)
+@@ -2469,6 +2491,8 @@ mod tests {
+             Some(filter),
+         );
+
++        let tun = resolver.resolve_tun("tun.twitter.com", false).await.unwrap();
++        assert_eq!(tun[0].to_string(), "1.1.1.1");
+         // 命中 fallback-filter domain 的域名直接走 fallback
+         let twitter_ips = resolver
+             .resolve_domain("api.twitter.com", false)
+diff --git a/crates/vp-ffi/build.rs b/crates/vp-ffi/build.rs
+index 227535d..7c5a8c9 100644
+--- a/crates/vp-ffi/build.rs
++++ b/crates/vp-ffi/build.rs
+@@ -3,6 +3,11 @@
+ //! `Kernel version / commit / build / architecture` 是 issue #10 里明确要求的
+ //! 诊断信息：只有版本号看不出打没打本地补丁队列，也无法定位是哪一次构建。
+ fn main() {
++    for key in ["VPCORE_PATCH_LEVEL", "VPCORE_PATCH_FINGERPRINT", "VPCORE_APP_COMMIT"] {
++        println!("cargo:rerun-if-env-changed={key}");
++        let value = std::env::var(key).unwrap_or_else(|_| "unknown".into());
++        println!("cargo:rustc-env={key}={value}");
++    }
+     println!("cargo:rerun-if-env-changed=VPCORE_BUILD_PROFILE");
+     println!("cargo:rerun-if-changed=../../.vpcore-commit");
+     println!("cargo:rustc-check-cfg=cfg(vpcore_commit_present)");
+diff --git a/crates/vp-ffi/src/lib.rs b/crates/vp-ffi/src/lib.rs
+index 15be361..677516a 100644
+--- a/crates/vp-ffi/src/lib.rs
++++ b/crates/vp-ffi/src/lib.rs
+@@ -433,12 +433,13 @@ pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
+ pub const BUILD_COMMIT: &str = env!("VPCORE_BUILD_COMMIT");
+ pub const BUILD_PROFILE: &str = env!("VPCORE_BUILD_PROFILE");
+
+-/// 获取内核构建信息（`version|commit|build` 一行）。
++/// 获取内核构建信息（`version|commit|build|level|fingerprint|app` 一行）。
+ ///
+ /// 返回值：堆分配的 C 字符串指针（由调用方使用 vp_free_string 释放）。
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn vp_build_info() -> *mut c_char {
+-    let info = format!("{BUILD_VERSION}|{BUILD_COMMIT}|{BUILD_PROFILE}");
++    let info = format!("{BUILD_VERSION}|{BUILD_COMMIT}|{BUILD_PROFILE}|{}|{}|{}",
++        env!("VPCORE_PATCH_LEVEL"), env!("VPCORE_PATCH_FINGERPRINT"), env!("VPCORE_APP_COMMIT"));
+     CString::new(info)
+         .unwrap_or_else(|_| CString::new("unknown|unknown|unknown").unwrap())
+         .into_raw()
+@@ -468,7 +469,7 @@ mod tests {
+             let text = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+             vp_free_string(ptr);
+             let parts: Vec<&str> = text.split('|').collect();
+-            assert_eq!(parts.len(), 3, "build info 应为 version|commit|build: {text}");
++            assert_eq!(parts.len(), 6, "build info 应为 version|commit|build|level|fingerprint|app: {text}");
+             assert_eq!(parts[0], env!("CARGO_PKG_VERSION"));
+             assert!(!parts[1].is_empty(), "构建提交不能为空");
+             assert!(
+diff --git a/crates/vp-router/src/lib.rs b/crates/vp-router/src/lib.rs
+index 324c66f..7ddc225 100644
+--- a/crates/vp-router/src/lib.rs
++++ b/crates/vp-router/src/lib.rs
+@@ -356,18 +356,17 @@ impl Router {
+     /// 健康检查要知道"现在到底走哪个节点"，只看 `/proxies` 还得宿主自己去
+     /// 猜哪个组算主组。
+     pub fn effective_outbound_name(&self) -> Option<String> {
+-        let name_of = |ob: &Arc<dyn Outbound>| -> Option<String> {
+-            let name = ob.name().to_string();
+-            self.groups
+-                .get(&name)
+-                .map(|g| g.selected_name().to_string())
+-                .or(Some(name))
++        let mut name = match self.mode {
++            Mode::Direct => return Some(OUTBOUND_DIRECT.to_string()),
++            Mode::Global => self.global_outbound.name().to_string(),
++            Mode::Rule => self.fallback_proxy_outbound()?.name().to_string(),
+         };
+-        match self.mode {
+-            Mode::Direct => Some(OUTBOUND_DIRECT.to_string()),
+-            Mode::Global => name_of(&self.global_outbound),
+-            Mode::Rule => self.fallback_proxy_outbound().and_then(|ob| name_of(&ob)),
++        // A selector can point at another selector or an automatic group.
++        for _ in 0..=self.groups.len() {
++            let Some(group) = self.groups.get(&name) else { return Some(name) };
++            name = group.selected_name().to_string();
+         }
++        None
+     }
+
+     /// 寻找默认的兜底代理策略出站（优先 PROXY 组，否则首个代理组，否则首个非内置出站）
+diff --git a/crates/vp-tun/src/dns_gate.rs b/crates/vp-tun/src/dns_gate.rs
+index 05f332f..921ffcb 100644
+--- a/crates/vp-tun/src/dns_gate.rs
++++ b/crates/vp-tun/src/dns_gate.rs
+@@ -164,18 +164,29 @@ impl DnsGate {
+         });
+     }
+
++    #[cfg(test)]
+     pub async fn answer(
+         self: &Arc<Self>,
+         query: &[u8],
+         deadline: Instant,
+         resolve: impl std::future::Future<Output = Vec<u8>>,
++    ) -> Vec<u8> {
++        self.answer_with_cache(query, deadline, true, resolve).await
++    }
++
++    pub async fn answer_with_cache(
++        self: &Arc<Self>,
++        query: &[u8],
++        deadline: Instant,
++        cache: bool,
++        resolve: impl std::future::Future<Output = Vec<u8>>,
+     ) -> Vec<u8> {
+         let started = Instant::now();
+         let key = (EPOCH.load(Relaxed), Arc::<[u8]>::from(&query[2..]));
+         let lookup = async {
+             let role = {
+                 let mut s = self.state.lock().unwrap();
+-                if let Some((until, bytes, _)) = s.failures.get(&key)
++                if cache && let Some((until, bytes, _)) = s.failures.get(&key)
+                     && *until > Instant::now()
+                 {
+                     HITS.fetch_add(1, Relaxed);
+@@ -199,7 +210,7 @@ impl DnsGate {
+                     ACTIVE.fetch_add(1, Relaxed);
+                     let _running = Running;
+                     let bytes = Arc::<[u8]>::from(resolve.await);
+-                    self.remember(key.clone(), bytes.clone());
++                    if cache { self.remember(key.clone(), bytes.clone()); }
+                     leader.tx.send_replace(Some(bytes.clone()));
+                     Some(bytes)
+                 }
+@@ -311,6 +322,13 @@ mod tests {
+                 .await,
+             servfail(&other)
+         );
++        // Disabling cache bypasses even a SERVFAIL stored by the old config.
++        assert_eq!(
++            g.answer_with_cache(&other, Instant::now() + TIMEOUT, false, async {
++                build_empty_response(&other)
++            }).await,
++            build_empty_response(&other)
++        );
+         other[2] ^= 1;
+         assert_eq!(
+             g.answer(&other, Instant::now() + TIMEOUT, async {
+diff --git a/crates/vp-tun/src/lib.rs b/crates/vp-tun/src/lib.rs
+index e167b33..7653b69 100644
+--- a/crates/vp-tun/src/lib.rs
++++ b/crates/vp-tun/src/lib.rs
+@@ -412,6 +412,16 @@ enum LiveDns {
+ }
+
+ impl LiveDns {
++    fn pool_for_flow(&self, fallback: &Arc<FakeIpPool>, enabled: bool) -> (Arc<FakeIpPool>, bool) {
++        match self {
++            Self::Handle(handle) => match handle.snapshot().fake_ip {
++                Some(pool) => (pool, true),
++                None => (fallback.clone(), false),
++            },
++            Self::Fixed { .. } => (fallback.clone(), enabled),
++        }
++    }
++
+     /// (resolver, fake-ip 过滤名单, ipv6, Fake-IP 是否开启)
+     ///
+     /// 句柄快照里 `fake_ip` 为 None 就是用户关掉 Fake-IP：热重载 swap 之后
+@@ -483,7 +493,7 @@ where
+         let dns = dns.clone();
+         let live_dns = live_dns.clone();
+         let dns_hijack = cfg.dns_hijack;
+-        let fake_ip_enabled = live_dns.snapshot(cfg.fake_ip_enabled).3;
++        let (pool, fake_ip_enabled) = live_dns.pool_for_flow(&pool, cfg.fake_ip_enabled);
+         tokio::spawn(async move {
+             match stream {
+                 IpStackStream::Tcp(tcp) => {
+@@ -837,9 +847,19 @@ async fn handle_dns(
+         let pool = pool.clone();
+         let (gate, tx) = (gate.clone(), tx.clone());
+         // 每条查询读一次实时快照：热重载后的上游/hosts/过滤名单/ipv6/Fake-IP 开关立刻生效。
+-        let (resolver, filter, ipv6, live_fake_ip) = live_dns.snapshot(fake_ip_enabled);
++        let (resolver, filter, ipv6, live_fake_ip, pool) = match &live_dns {
++            LiveDns::Handle(handle) => {
++                let snap = handle.snapshot();
++                (snap.resolver, snap.fake_ip_filter, snap.ipv6, snap.fake_ip.is_some(),
++                 snap.fake_ip.unwrap_or_else(|| pool.clone()))
++            }
++            LiveDns::Fixed { .. } => {
++                let (resolver, filter, ipv6, enabled) = live_dns.snapshot(fake_ip_enabled);
++                (resolver, filter, ipv6, enabled, pool.clone())
++            }
++        };
+         tokio::spawn(async move {
+-            let bytes = gate.answer(&query, ticket.deadline,
++            let bytes = gate.answer_with_cache(&query, ticket.deadline, resolver.cache_enabled(),
+                 build_dns_reply(&query, &pool, &resolver, &filter, ipv6, live_fake_ip)).await;
+             let _ = tx.try_send(dns_gate::Reply { deadline: ticket.deadline, bytes, _ticket: ticket });
+         });
+@@ -867,6 +887,11 @@ pub async fn build_dns_reply(
+     const SVCB: u16 = 64;
+     const HTTPS: u16 = 65;
+
++    if matches!(qtype, A | AAAA) {
++        if let Some(ips) = resolver.lookup_hosts(&name, true) {
++            return address_reply(query, &ips, qtype == AAAA);
++        }
++    }
+     let fake_mode = fake_ip_enabled && !vp_dns::is_fake_ip_filtered(&name, filter);
+
+     if qtype == PTR {
+@@ -890,7 +915,19 @@ pub async fn build_dns_reply(
+         return vp_dns::wire::build_empty_response(query);
+     }
+
+-    // 过滤名单域名或其它记录类型：通过物理网卡防环路 UDP 套接字转发上游
++    if matches!(qtype, A | AAAA) {
++        return match resolver.resolve_tun(&name, qtype == AAAA).await {
++            Ok(ips) => address_reply(query, &ips, qtype == AAAA),
++            Err(Error::DnsCode(code)) => {
++                let mut reply = vp_dns::wire::build_empty_response(query);
++                reply[3] |= code & 15;
++                reply
++            }
++            Err(_) => servfail(query),
++        };
++    }
++
++    // Preserve the raw wire response for non-address record types.
+     if let Some(up) = resolver.first_udp_server() {
+         if let Ok(fwd) = vp_transport::create_udp_socket("0.0.0.0:0".parse().unwrap()) {
+             if fwd.connect(up).await.is_ok() && fwd.send(query).await.is_ok() {
+@@ -913,6 +950,24 @@ pub async fn build_dns_reply(
+     servfail(query)
+ }
+
++fn address_reply(query: &[u8], ips: &[IpAddr], v6: bool) -> Vec<u8> {
++    let mut response = vp_dns::wire::build_empty_response(query);
++    let header = response.len();
++    let mut count = 0u16;
++    for ip in ips {
++        let answer = match ip {
++            IpAddr::V4(ip) if !v6 => vp_dns::wire::build_a_response(query, *ip),
++            IpAddr::V6(ip) if v6 => vp_dns::wire::build_aaaa_response(query, *ip),
++            _ => continue,
++        };
++        if response.len() + answer.len() - header > 512 { break; }
++        response.extend_from_slice(&answer[header..]);
++        count += 1;
++    }
++    response[6..8].copy_from_slice(&count.to_be_bytes());
++    response
++}
++
+ fn parse_ptr_name(name: &str) -> Option<std::net::Ipv4Addr> {
+     let prefix = name.strip_suffix(".in-addr.arpa")?;
+     let parts: Vec<&str> = prefix.split('.').collect();
+diff --git a/crates/vp-tun/tests/tun_dns_runtime.rs b/crates/vp-tun/tests/tun_dns_runtime.rs
+new file mode 100644
+index 0000000..acc8a97
+--- /dev/null
++++ b/crates/vp-tun/tests/tun_dns_runtime.rs
+@@ -0,0 +1,73 @@
++use std::sync::Arc;
++use vp_dns::{FakeIpPool, Resolver, wire};
++#[tokio::test]
++async fn live_hosts_reaches_tun() {
++    let r = Arc::new(
++        Resolver::new(vec![]).with_hosts(
++            [(
++                "review.test".to_owned(),
++                vec!["192.0.2.11".parse().unwrap()],
++            )]
++            .into(),
++        ),
++    );
++    assert!(r.lookup_hosts("review.test", false).is_some());
++    let p = Arc::new(FakeIpPool::new("198.18.0.0/16").unwrap());
++    let q = wire::build_query(1, "review.test", wire::QType::A);
++    let reply = vp_tun::build_dns_reply(&q, &p, &r, &[], false, false).await;
++    assert_eq!(reply[3] & 15, 0, "TUN should answer a local hosts record");
++    assert_eq!(
++        reply,
++        wire::build_a_response(&q, "192.0.2.11".parse().unwrap())
++    );
++    let fake = vp_tun::build_dns_reply(&q, &p, &r, &[], false, true).await;
++    assert_eq!(fake, reply, "hosts must take precedence over fake-ip");
++    let q6 = wire::build_query(2, "review.test", wire::QType::Aaaa);
++    let empty = vp_tun::build_dns_reply(&q6, &p, &r, &[], true, true).await;
++    assert_eq!(empty, wire::build_empty_response(&q6));
++}
++#[tokio::test]
++async fn repeated_tun_a_queries_with_cache_enabled() {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let r = Arc::new(
++        Resolver::new(vec![udp.local_addr().unwrap().to_string()]).with_cache_enabled(true),
++    );
++    let count = Arc::new(AtomicUsize::new(0));
++    let c = count.clone();
++    let server = tokio::spawn(async move {
++        let mut buf = [0; 1500];
++        while let Ok((n, addr)) = udp.recv_from(&mut buf).await {
++            c.fetch_add(1, Ordering::Relaxed);
++            udp.send_to(
++                &wire::build_a_response(&buf[..n], "192.0.2.22".parse().unwrap()),
++                addr,
++            )
++            .await
++            .unwrap();
++        }
++    });
++    let p = Arc::new(FakeIpPool::new("198.18.0.0/16").unwrap());
++    for i in 1..=2 {
++        let q = wire::build_query(i, "review.test", wire::QType::A);
++        let reply = vp_tun::build_dns_reply(&q, &p, &r, &[], false, false).await;
++        assert_eq!(reply[3] & 15, 0);
++    }
++    assert_eq!(
++        count.load(Ordering::Relaxed),
++        1,
++        "number of upstream requests"
++    );
++    r.flush_cache();
++    let q = wire::build_query(3, "review.test", wire::QType::A);
++    let _ = vp_tun::build_dns_reply(&q, &p, &r, &[], false, false).await;
++    assert_eq!(count.load(Ordering::Relaxed), 2);
++    let off = Arc::new(
++        Resolver::new(vec![r.first_udp_server().unwrap().to_string()]).with_cache_enabled(false),
++    );
++    for _ in 0..2 {
++        let _ = vp_tun::build_dns_reply(&q, &p, &off, &[], false, false).await;
++    }
++    assert_eq!(count.load(Ordering::Relaxed), 4);
++    server.abort();
++}

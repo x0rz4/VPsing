@@ -1,0 +1,366 @@
+diff --git a/crates/vp-app/src/api/configs.rs b/crates/vp-app/src/api/configs.rs
+index 1f89340..62d2450 100644
+--- a/crates/vp-app/src/api/configs.rs
++++ b/crates/vp-app/src/api/configs.rs
+@@ -208,12 +216,15 @@ pub(crate) async fn handle_rules_get(
+ 
+ pub(crate) async fn handle_dns_flush(stream: &mut tokio::net::TcpStream, st: &ApiState) {
+     st.dns_handle.resolver().flush_cache();
++    // DNS 结论变了，靠嗅探缓存兜底的旧域名也不能再用
++    vp_core::sniff::sniff_cache_clear();
+     reply(stream, 200, "OK", &json!({"message": "dns cache flushed"})).await;
+ }
+ 
+ pub(crate) async fn handle_fakeip_flush(stream: &mut tokio::net::TcpStream, st: &ApiState) {
+     vp_dns::flush_global_fake_ip_pool();
+     st.dns_handle.resolver().flush_cache();
++    vp_core::sniff::sniff_cache_clear();
+     reply(stream, 204, "No Content", &json!({})).await;
+ }
+ 
+diff --git a/crates/vp-app/src/lib.rs b/crates/vp-app/src/lib.rs
+index 11d09d3..13802f6 100644
+--- a/crates/vp-app/src/lib.rs
++++ b/crates/vp-app/src/lib.rs
+@@ -632,6 +697,8 @@ pub(crate) async fn commit_reload(
+     vp_transport::set_global_node_resolver(new_dns_snap.resolver.clone(), new_dns_snap.ipv6);
+     vp_transport::tls::set_global_resolver(new_dns_snap.resolver);
+     target.router.swap(new_app.router.current());
++    // 规则集/配置变了，之前嗅探缓存的域名可能已指向别的出站
++    vp_core::sniff::sniff_cache_clear();
+ 
+     *target.restart_required_fields.write().unwrap() = restart_fields.clone();
+     if !restart_fields.is_empty() {
+diff --git a/crates/vp-core/src/sniff.rs b/crates/vp-core/src/sniff.rs
+index c29fd99..03f2ecc 100644
+--- a/crates/vp-core/src/sniff.rs
++++ b/crates/vp-core/src/sniff.rs
+@@ -13,22 +13,39 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+ use crate::stream::ProxyStream;
+ 
+ // ---------------------------------------------------------------------------
+-// 嗅探结果短缓存：浏览器对同一目标并发建连（6 连接 / 资源分片）极为常见，
+-// 缓存 (dst ip, port) -> 域名 让后续连接免除重复的 30ms 嗅探等待
++// 嗅探结果短缓存：只在"本次连接没嗅到域名"时兜底使用。
++//
++// 这里曾经用 (dst ip, port) 直接命中就跳过嗅探 —— 共享 IP（CDN / 大厂多域名同 IP）
++// 场景下会把上一个连接嗅到的域名套到新连接上，造成分流错误。
++// 现在的规则：
++//   - 每次连接都先自己嗅探，嗅到的域名永远优先；
++//   - 只有本次嗅探拿不到域名（客户端未在窗口内发言）时，才回落到缓存；
++//   - 缓存按 (传输层, ip, port) 分开，TCP 与 QUIC 互不串用；
++//   - 网络切换 / DNS 刷新时整表清空，旧网络下的结论不再复用。
+ // ---------------------------------------------------------------------------
+ 
++/// 嗅探结果所属传输层：TCP 的 SNI/HTTP Host 与 QUIC 的 SNI 来源不同，
++/// 同一 (ip, port) 上的 TCP 与 UDP 结论不能互相顶替。
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum SniffProto {
++    Tcp,
++    Udp,
++}
++
+ const SNIFF_CACHE_TTL: Duration = Duration::from_secs(60);
+ const SNIFF_CACHE_CAP: usize = 4096;
+ 
+-/// (目标 ip, port) -> (嗅探域名, 记录时间)
+-type SniffCacheMap = HashMap<(IpAddr, u16), (String, Instant)>;
++/// (传输层, 目标 ip, port) -> (嗅探域名, 记录时间)
++type SniffCacheMap = HashMap<(SniffProto, IpAddr, u16), (String, Instant)>;
+ 
+ static SNIFF_CACHE: std::sync::OnceLock<Mutex<SniffCacheMap>> = std::sync::OnceLock::new();
+ 
+-/// 查询嗅探结果缓存（未过期命中返回域名）
+-pub fn sniff_cache_get(ip: IpAddr, port: u16) -> Option<String> {
++/// 查询嗅探结果缓存（未过期命中返回域名）。
++///
++/// 仅作为"本次没嗅到域名"时的兜底，绝不能用来跳过嗅探本身。
++pub fn sniff_cache_get(proto: SniffProto, ip: IpAddr, port: u16) -> Option<String> {
+     let m = SNIFF_CACHE.get_or_init(Default::default).lock().unwrap();
+-    let (domain, at) = m.get(&(ip, port))?;
++    let (domain, at) = m.get(&(proto, ip, port))?;
+     if at.elapsed() < SNIFF_CACHE_TTL {
+         Some(domain.clone())
+     } else {
+@@ -37,7 +54,7 @@ pub fn sniff_cache_get(ip: IpAddr, port: u16) -> Option<String> {
+ }
+ 
+ /// 写入嗅探结果；容量触顶时先清理过期条目，仍满则整表清空（短 TTL 下代价可控）
+-pub fn sniff_cache_put(ip: IpAddr, port: u16, domain: String) {
++pub fn sniff_cache_put(proto: SniffProto, ip: IpAddr, port: u16, domain: String) {
+     let mut m = SNIFF_CACHE.get_or_init(Default::default).lock().unwrap();
+     if m.len() >= SNIFF_CACHE_CAP {
+         let now = std::time::Instant::now();
+@@ -47,7 +64,14 @@ pub fn sniff_cache_put(ip: IpAddr, port: u16, domain: String) {
+             m.clear();
+         }
+     }
+-    m.insert((ip, port), (domain, std::time::Instant::now()));
++    m.insert((proto, ip, port), (domain, std::time::Instant::now()));
++}
++
++/// 清空嗅探缓存：网络切换、DNS 刷新、配置热重载后旧结论不再成立。
++pub fn sniff_cache_clear() {
++    if let Some(m) = SNIFF_CACHE.get() {
++        m.lock().unwrap().clear();
++    }
+ }
+ 
+ /// 带有预读缓冲区的包装流：
+@@ -486,6 +510,25 @@ pub fn parse_http_host(buf: &[u8]) -> Option<String> {
+ /// 异步窥探流首包：读取至多 4KB 数据并在限定超时时间内解析 SNI / Host；
+ /// 扩容至 4KB 可无损容纳现代 Chrome 124+ 携带后量子（Post-Quantum Kyber / ML-KEM-768）与 ECH 的膨胀 ClientHello。
+ /// 无论是否匹配成功，均返回还原后的无损 `Box<dyn ProxyStream>`。
++/// TCP 首包嗅探 + 短缓存兜底，返回 `(域名, 是否来自缓存, 流)`。
++///
++/// 顺序永远是"先嗅探本次连接，嗅不到才查缓存"：共享 IP 上复用别的连接的
++/// 嗅探结论会直接把流量分到错误的出站。缓存条目只在成功嗅到域名时写入。
++pub async fn sniff_tcp_stream_cached(
++    stream: Box<dyn ProxyStream>,
++    dst_ip: IpAddr,
++    dst_port: u16,
++) -> (Option<String>, bool, Box<dyn ProxyStream>) {
++    let (sniffed, peeked) = sniff_stream(stream, Duration::from_millis(30)).await;
++    if let Some(domain) = sniffed {
++        sniff_cache_put(SniffProto::Tcp, dst_ip, dst_port, domain.clone());
++        return (Some(domain), false, peeked);
++    }
++    let cached = sniff_cache_get(SniffProto::Tcp, dst_ip, dst_port);
++    let from_cache = cached.is_some();
++    (cached, from_cache, peeked)
++}
++
+ pub async fn sniff_stream(
+     mut stream: Box<dyn ProxyStream>,
+     timeout: Duration,
+@@ -506,6 +549,49 @@ mod tests {
+     use super::*;
+     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ 
++    /// 回归（#05）：共享 IP 下不能复用别的连接嗅到的域名，TCP / UDP 各存一份。
++    #[tokio::test]
++    async fn sniff_cache_is_per_proto_and_never_skips_sniffing() {
++        let ip: IpAddr = "203.0.113.7".parse().unwrap();
++        sniff_cache_clear();
++        sniff_cache_put(SniffProto::Tcp, ip, 443, "first.example".into());
++
++        // 本次连接嗅到别的域名 → 以本次结果为准，并更新缓存
++        let (client, server) = tokio::io::duplex(4096);
++        let writer = tokio::spawn(async move {
++            let mut client = client;
++            client
++                .write_all(b"GET / HTTP/1.1\r\nHost: second.example\r\n\r\n")
++                .await
++                .unwrap();
++        });
++        let (domain, from_cache, _peeked) =
++            sniff_tcp_stream_cached(Box::new(server), ip, 443).await;
++        writer.await.unwrap();
++        assert_eq!(domain.as_deref(), Some("second.example"));
++        assert!(!from_cache, "嗅到域名时不能标成缓存兜底");
++        assert_eq!(
++            sniff_cache_get(SniffProto::Tcp, ip, 443).as_deref(),
++            Some("second.example")
++        );
++
++        // TCP 的结论不能给 QUIC 用
++        assert_eq!(sniff_cache_get(SniffProto::Udp, ip, 443), None);
++
++        // 本次嗅不到（客户端没发言）才回落到缓存
++        let (client, server) = tokio::io::duplex(4096);
++        let (domain, from_cache, _peeked) =
++            sniff_tcp_stream_cached(Box::new(server), ip, 443).await;
++        assert_eq!(domain.as_deref(), Some("second.example"));
++        assert!(from_cache);
++        drop(client);
++
++        // 清理后不再兜底
++        sniff_cache_clear();
++        assert_eq!(sniff_cache_get(SniffProto::Tcp, ip, 443), None);
++        assert_eq!(sniff_cache_get(SniffProto::Udp, ip, 443), None);
++    }
++
+     #[test]
+     fn test_parse_http_host() {
+         let req =
+diff --git a/crates/vp-ffi/src/lib.rs b/crates/vp-ffi/src/lib.rs
+index 2a24b15..1f996ba 100644
+--- a/crates/vp-ffi/src/lib.rs
++++ b/crates/vp-ffi/src/lib.rs
+@@ -89,6 +89,8 @@ pub unsafe extern "C" fn vp_notify_network_change() -> c_int {
+ 
+     let closed = inst.app.conns.close_all();
+     inst.app.dns_handle.resolver().flush_cache();
++    // 换了底层网络，旧网络下的嗅探结论同样失效
++    vp_core::sniff::sniff_cache_clear();
+     tracing::info!("宿主通知网络变化：已清理 {closed} 条旧连接并刷新 DNS 缓存");
+     VP_OK
+ }
+diff --git a/crates/vp-protocol/src/inbound/dispatch.rs b/crates/vp-protocol/src/inbound/dispatch.rs
+index afe3d8e..7e7951b 100644
+--- a/crates/vp-protocol/src/inbound/dispatch.rs
++++ b/crates/vp-protocol/src/inbound/dispatch.rs
+@@ -83,22 +83,21 @@ pub async fn dispatch_stream(
+         && matches!(reply, ClientReply::None)
+         && crate::sniff::is_sniffable_port(sess.dst.port)
+     {
+-        // 嗅探结果短缓存：同目标短时重复建连（浏览器并发连）免重复 30ms 嗅探等待
++        // 每次连接都自己嗅探（共享 IP 上不能复用别的连接的域名），
++        // 嗅不到时才用短缓存兜底。
+         let vp_common::Host::Ip(dst_ip) = sess.dst.host else {
+             unreachable!("外层 if 已保证 Ip 分支");
+         };
+-        if let Some(domain) = vp_core::sniff::sniff_cache_get(dst_ip, sess.dst.port) {
+-            debug!("sniff: 嗅探缓存命中 {} -> {}", sess.dst, domain);
+-            sess.dst.host = vp_common::Host::Domain(domain);
+-        } else {
+-            let (sniffed, peeked) =
+-                crate::sniff::sniff_stream(client, std::time::Duration::from_millis(30)).await;
+-            client = peeked;
+-            if let Some(domain) = sniffed {
++        let (domain, from_cache, peeked) =
++            vp_core::sniff::sniff_tcp_stream_cached(client, dst_ip, sess.dst.port).await;
++        client = peeked;
++        if let Some(domain) = domain {
++            if from_cache {
++                debug!("sniff: 缓存兜底 {} -> {}", sess.dst, domain);
++            } else {
+                 debug!("sniff: 嗅探到真实域名 {} -> {}", sess.dst, domain);
+-                vp_core::sniff::sniff_cache_put(dst_ip, sess.dst.port, domain.clone());
+-                sess.dst.host = vp_common::Host::Domain(domain);
+             }
++            sess.dst.host = vp_common::Host::Domain(domain);
+         }
+     }
+ 
+diff --git a/crates/vp-protocol/src/inbound/udp_nat.rs b/crates/vp-protocol/src/inbound/udp_nat.rs
+index 654c02c..53ae0d0 100644
+--- a/crates/vp-protocol/src/inbound/udp_nat.rs
++++ b/crates/vp-protocol/src/inbound/udp_nat.rs
+@@ -170,13 +170,22 @@ impl UdpNat {
+             .or_else(|| vp_dns::reverse_fake_ip(pkt.dst.ip()))
+             .or_else(|| {
+                 if matches!(dst_port, 443 | 8443 | 2053 | 2083 | 2087 | 2096) {
+-                    // QUIC SNI 嗅探结果短缓存：同目标后续数据报免除重复 HKDF+AES-GCM 解密
+-                    if let Some(d) = vp_core::sniff::sniff_cache_get(pkt.dst.ip(), dst_port) {
++                    // QUIC SNI 嗅探：当前数据报能解密就自己拿，拿不到才用短缓存兜底。
++                    // 缓存按 UDP 独立存放，不会复用同端口 TCP 的结论。
++                    if let Some(d) = vp_core::sniff::sniff_quic_sni(&pkt.data) {
++                        vp_core::sniff::sniff_cache_put(
++                            vp_core::SniffProto::Udp,
++                            pkt.dst.ip(),
++                            dst_port,
++                            d.clone(),
++                        );
+                         return Some(d);
+                     }
+-                    let d = vp_core::sniff::sniff_quic_sni(&pkt.data)?;
+-                    vp_core::sniff::sniff_cache_put(pkt.dst.ip(), dst_port, d.clone());
+-                    Some(d)
++                    vp_core::sniff::sniff_cache_get(
++                        vp_core::SniffProto::Udp,
++                        pkt.dst.ip(),
++                        dst_port,
++                    )
+                 } else {
+                     None
+                 }
+diff --git a/crates/vp-tun/src/lib.rs b/crates/vp-tun/src/lib.rs
+index 5e0fe4d..98e9cef 100644
+--- a/crates/vp-tun/src/lib.rs
++++ b/crates/vp-tun/src/lib.rs
+@@ -381,26 +447,24 @@ async fn dispatch_tcp(
+         }
+     }
+ 
+-    // 协议嗅探优化：对常见 Web 端口纯 IP 目标窥探首包 SNI / HTTP Host
++    // 协议嗅探优化：对常见 Web 端口纯 IP 目标窥探首包 SNI / HTTP Host。
++    // 每次连接都自己嗅探：共享 IP 场景下复用别的连接嗅到的域名会分错流。
+     if matches!(sess.dst.host, vp_common::Host::Ip(_))
+         && vp_core::sniff::is_sniffable_port(sess.dst.port)
+     {
+-        // 嗅探结果短缓存：同目标短时重复建连（浏览器并发连）免重复 30ms 嗅探等待
+         let vp_common::Host::Ip(dst_ip) = sess.dst.host else {
+             unreachable!("外层 if 已保证 Ip 分支");
+         };
+-        if let Some(domain) = vp_core::sniff::sniff_cache_get(dst_ip, sess.dst.port) {
+-            debug!("tun sniff: 缓存命中 {} -> {}", sess.dst, domain);
+-            sess.dst.host = vp_common::Host::Domain(domain);
+-        } else {
+-            let (sniffed, peeked) =
+-                vp_core::sniff_stream(client, std::time::Duration::from_millis(30)).await;
+-            client = peeked;
+-            if let Some(domain) = sniffed {
++        let (domain, from_cache, peeked) =
++            vp_core::sniff::sniff_tcp_stream_cached(client, dst_ip, sess.dst.port).await;
++        client = peeked;
++        if let Some(domain) = domain {
++            if from_cache {
++                debug!("tun sniff: 缓存兜底 {} -> {}", sess.dst, domain);
++            } else {
+                 debug!("tun sniff: 嗅探到真实域名 {} -> {}", sess.dst, domain);
+-                vp_core::sniff::sniff_cache_put(dst_ip, sess.dst.port, domain.clone());
+-                sess.dst.host = vp_common::Host::Domain(domain);
+             }
++            sess.dst.host = vp_common::Host::Domain(domain);
+         }
+     }
+ 
+@@ -470,30 +534,43 @@ async fn dispatch_udp(
+     let mut up_buf = [0u8; 65535];
+     let mut first_n: Option<usize> = None;
+ 
+-    // 若目标为纯 IP 且是常见 QUIC 端口，先读首包并尝试解密提取 QUIC Initial SNI
++    // 若目标为纯 IP 且是常见 QUIC 端口，先读首包并尝试解密提取 QUIC Initial SNI。
++    // 与 TCP 一致：本次嗅探结果永远优先，缓存只在本次拿不到域名时兜底，
++    // 且缓存按 UDP 独立存放，不与同一端口上的 TCP 结论串用。
+     if matches!(sess.dst.host, vp_common::Host::Ip(_))
+         && matches!(sess.dst.port, 443 | 8443 | 2053 | 2083 | 2087 | 2096)
+     {
+-        // 嗅探结果短缓存：同目标短时重复建流免除重复的 HKDF+AES-GCM 首包解密
+         let vp_common::Host::Ip(dst_ip) = sess.dst.host else {
+             unreachable!("外层 if 已保证 Ip 分支");
+         };
+-        if let Some(domain) = vp_core::sniff::sniff_cache_get(dst_ip, sess.dst.port) {
+-            debug!("tun quic sniff: 缓存命中 {} -> {}", sess.dst, domain);
+-            sess.dst.host = vp_common::Host::Domain(domain);
+-        } else if let Ok(Ok(n)) =
++        let mut domain = None;
++        if let Ok(Ok(n)) =
+             tokio::time::timeout(std::time::Duration::from_millis(50), udp.read(&mut up_buf)).await
+         {
+-            if n > 0 {
+-                first_n = Some(n);
+-                if let Some(domain) = vp_core::sniff::sniff_quic_sni(&up_buf[..n]) {
+-                    debug!("tun quic sniff: 嗅探到真实域名 {} -> {}", sess.dst, domain);
+-                    vp_core::sniff::sniff_cache_put(dst_ip, sess.dst.port, domain.clone());
+-                    sess.dst.host = vp_common::Host::Domain(domain);
+-                }
+-            } else {
++            if n == 0 {
+                 return Ok(());
+             }
++            first_n = Some(n);
++            domain = vp_core::sniff::sniff_quic_sni(&up_buf[..n]);
++            if let Some(d) = &domain {
++                debug!("tun quic sniff: 嗅探到真实域名 {} -> {}", sess.dst, d);
++                vp_core::sniff::sniff_cache_put(
++                    vp_core::SniffProto::Udp,
++                    dst_ip,
++                    sess.dst.port,
++                    d.clone(),
++                );
++            }
++        }
++        if domain.is_none() {
++            domain =
++                vp_core::sniff::sniff_cache_get(vp_core::SniffProto::Udp, dst_ip, sess.dst.port);
++            if let Some(d) = &domain {
++                debug!("tun quic sniff: 缓存兜底 {} -> {}", sess.dst, d);
++            }
++        }
++        if let Some(domain) = domain {
++            sess.dst.host = vp_common::Host::Domain(domain);
+         }
+     }
+ 

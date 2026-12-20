@@ -1,0 +1,408 @@
+diff --git a/crates/vp-core/src/conn_table.rs b/crates/vp-core/src/conn_table.rs
+index 27b5f99..65f118a 100644
+--- a/crates/vp-core/src/conn_table.rs
++++ b/crates/vp-core/src/conn_table.rs
+@@ -1,12 +1,58 @@
+ //! 活动连接表：供外部控制器查询 / 关闭连接。
+ 
+ use std::collections::HashMap;
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+ use serde::Serialize;
++use tokio::sync::Notify;
+ use tokio::task::AbortHandle;
+ 
++/// 连接取消信号：转发路径的统一取消原语。
++///
++/// 与 `AbortHandle` 的差别：取消是**协作式**的——任务在下一个 await 点自行
++/// 收尾（关闭 socket、回写统计、从连接表/会话表移除），而不是被强行丢弃在
++/// 半途。TCP 快速路径（`copy_bidirectional_with_sizes`）与 UDP 会话循环都
++/// 没有可单独 abort 的泵任务，只能靠它退出；`RelayGuard` 与各 UDP 循环在
++/// 退出时释放资源，因此连接表清空后不会留下仍在传输的转发任务。
++#[derive(Clone, Default)]
++pub struct CancelToken(Arc<CancelState>);
++
++#[derive(Default)]
++struct CancelState {
++    cancelled: AtomicBool,
++    notify: Notify,
++}
++
++impl CancelToken {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// 触发取消（幂等，可在持锁状态下调用）
++    pub fn cancel(&self) {
++        if !self.0.cancelled.swap(true, Ordering::SeqCst) {
++            self.0.notify.notify_waiters();
++        }
++    }
++
++    pub fn is_cancelled(&self) -> bool {
++        self.0.cancelled.load(Ordering::SeqCst)
++    }
++
++    /// 等待取消；已取消时立即返回
++    pub async fn cancelled(&self) {
++        let notified = self.0.notify.notified();
++        tokio::pin!(notified);
++        // 先注册唤醒，再检查标志，避免两次检查之间丢失通知
++        notified.as_mut().enable();
++        if self.is_cancelled() {
++            return;
++        }
++        notified.await;
++    }
++}
++
+ #[derive(Debug, Clone, Serialize)]
+ pub struct ConnMeta {
+     pub id: u64,
+@@ -36,6 +82,7 @@ struct ConnEntry {
+     meta: ConnMeta,
+     up: Arc<AtomicU64>,
+     down: Arc<AtomicU64>,
++    cancel: CancelToken,
+     aborts: Vec<AbortHandle>,
+ }
+ 
+@@ -62,11 +109,13 @@ impl Default for ConnTable {
+     }
+ }
+ 
+-/// register() 的返回：连接 id 与实时流量计数器
++/// register() 的返回：连接 id、实时流量计数器与取消信号
+ pub struct RegisteredConn {
+     pub id: u64,
+     pub up: Arc<AtomicU64>,
+     pub down: Arc<AtomicU64>,
++    /// 转发任务据此感知连接被关闭（`kill` / `close_all` / `kill_by_user`）
++    pub cancel: CancelToken,
+ }
+ 
+ impl ConnTable {
+@@ -78,16 +127,23 @@ impl ConnTable {
+         let id = meta.id;
+         let up = Arc::new(AtomicU64::new(0));
+         let down = Arc::new(AtomicU64::new(0));
++        let cancel = CancelToken::new();
+         self.shards[shard_of(id)].lock().unwrap().insert(
+             id,
+             ConnEntry {
+                 meta,
+                 up: up.clone(),
+                 down: down.clone(),
++                cancel: cancel.clone(),
+                 aborts: Vec::new(),
+             },
+         );
+-        RegisteredConn { id, up, down }
++        RegisteredConn {
++            id,
++            up,
++            down,
++            cancel,
++        }
+     }
+ 
+     /// 转发任务 spawn 后挂载终止句柄
+@@ -105,6 +161,7 @@ impl ConnTable {
+         let entry = self.shards[shard_of(id)].lock().unwrap().remove(&id);
+         match entry {
+             Some(e) => {
++                e.cancel.cancel();
+                 for h in e.aborts {
+                     h.abort();
+                 }
+@@ -120,6 +177,7 @@ impl ConnTable {
+             let mut inner = shard.lock().unwrap();
+             n += inner.len();
+             for (_, e) in inner.drain() {
++                e.cancel.cancel();
+                 for h in e.aborts {
+                     h.abort();
+                 }
+@@ -140,6 +198,7 @@ impl ConnTable {
+                 .collect();
+             for id in to_remove {
+                 if let Some(e) = inner.remove(&id) {
++                    e.cancel.cancel();
+                     for h in e.aborts {
+                         h.abort();
+                     }
+diff --git a/crates/vp-core/src/lib.rs b/crates/vp-core/src/lib.rs
+index 0c7760b..d1be139 100644
+--- a/crates/vp-core/src/lib.rs
++++ b/crates/vp-core/src/lib.rs
+@@ -19,7 +19,7 @@ pub mod stream;
+ pub mod tunnel;
+ pub mod user;
+ 
+-pub use conn_table::{ConnMeta, ConnSnapshot, ConnTable};
++pub use conn_table::{CancelToken, ConnMeta, ConnSnapshot, ConnTable};
+ pub use gate::{InboundGate, KnockGate, RrlDecision, UdpRrlLimiter};
+ pub use inbound::{Inbound, InboundCtx};
+ pub use outbound::{ChainedOutbound, Outbound};
+diff --git a/crates/vp-core/src/tunnel.rs b/crates/vp-core/src/tunnel.rs
+index ec97633..fd95d3c 100644
+--- a/crates/vp-core/src/tunnel.rs
++++ b/crates/vp-core/src/tunnel.rs
+@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+ use tokio::task::JoinHandle;
+ use vp_common::{Stats, get_buf};
+ 
+-use crate::conn_table::{ConnMeta, ConnTable};
++use crate::conn_table::{CancelToken, ConnMeta, ConnTable};
+ use crate::rate_limit::{BandwidthLimiter, BrutalPacer, TokenBucket};
+ #[cfg(target_os = "linux")]
+ use crate::splice;
+@@ -38,12 +38,17 @@ struct RelayGuard {
+     id: Option<u64>,
+     stats: Option<Arc<Stats>>,
+     user: Option<Arc<UserAccount>>,
++    cancel: Option<CancelToken>,
+     t1: Option<tokio::task::AbortHandle>,
+     t2: Option<tokio::task::AbortHandle>,
+ }
+ 
+ impl Drop for RelayGuard {
+     fn drop(&mut self) {
++        // 转发任务退出即触发取消，任何挂在同一连接上的子任务都随之收尾。
++        if let Some(c) = self.cancel.take() {
++            c.cancel();
++        }
+         if let Some(h) = self.t1.take() {
+             h.abort();
+         }
+@@ -172,6 +177,10 @@ pub async fn relay(
+                         }
+                         _ => None,
+                     };
++                    let cancel = registered
++                        .as_ref()
++                        .map(|rc| rc.cancel.clone())
++                        .unwrap_or_default();
+                     let splice_guard = RelayGuard {
+                         table: hook.table.clone(),
+                         id: registered.as_ref().map(|rc| rc.id),
+@@ -181,11 +190,19 @@ pub async fn relay(
+                             None
+                         },
+                         user: hook.user.clone(),
++                        cancel: Some(cancel.clone()),
+                         t1: None,
+                         t2: None,
+                     };
+-                    match splice::relay_pair(a, b, hook.stats.clone()).await {
+-                        Ok((up, down)) => {
++                    // `None` = 被取消（cancel 信号），`Some(Err)` = splice 本身失败。
++                    // 取消必须直接返回：落回通用泵会让刚被关掉的连接重新开始传输。
++                    let spliced = tokio::select! {
++                        biased;
++                        _ = cancel.cancelled() => None,
++                        r = splice::relay_pair(a, b, hook.stats.clone()) => Some(r),
++                    };
++                    match spliced {
++                        Some(Ok((up, down))) => {
+                             // 终值写回连接表条目（条目随守卫移除，但保持计数语义一致）
+                             if let Some(rc) = &registered {
+                                 rc.up.store(up, Ordering::Relaxed);
+@@ -194,7 +211,11 @@ pub async fn relay(
+                             drop(splice_guard);
+                             return (up + pre_up, down + pre_down);
+                         }
+-                        Err(_) => {
++                        None => {
++                            drop(splice_guard);
++                            return (pre_up, pre_down);
++                        }
++                        Some(Err(_)) => {
+                             drop(splice_guard);
+                             // 落回下方通用泵
+                         }
+@@ -235,6 +256,10 @@ pub async fn relay(
+     // 消除 2 次 tokio::spawn 与 BiLock 互斥锁开销，CPU 占用与调度损耗降至极致
+     let has_qos = hook.limiter.is_some() || hook.user.is_some() || hook.brutal.is_some();
+     if !has_qos {
++        let cancel = registered
++            .as_ref()
++            .map(|rc| rc.cancel.clone())
++            .unwrap_or_default();
+         let guard = RelayGuard {
+             table: hook.table.clone(),
+             id,
+@@ -244,6 +269,7 @@ pub async fn relay(
+                 None
+             },
+             user: None,
++            cancel: Some(cancel.clone()),
+             t1: None,
+             t2: None,
+         };
+@@ -264,13 +290,18 @@ pub async fn relay(
+             global: hook.stats.as_ref().map(|s| &s.upload),
+         };
+         // Partial writes are already accounted for, including on I/O errors.
+-        let _ = tokio::io::copy_bidirectional_with_sizes(
+-            &mut client,
+-            &mut remote,
+-            UP_BUF_SIZE,
+-            DOWN_BUF_SIZE,
+-        )
+-        .await;
++        // 连接被关闭（kill / close_all / kill_by_user）时取消令牌响起，
++        // 立即结束本次直通转发，不留仍在传输的幽灵连接。
++        tokio::select! {
++            biased;
++            _ = cancel.cancelled() => {}
++            _ = tokio::io::copy_bidirectional_with_sizes(
++                &mut client,
++                &mut remote,
++                UP_BUF_SIZE,
++                DOWN_BUF_SIZE,
++            ) => {}
++        }
+         let up_bytes = up.load(Ordering::Relaxed);
+         let down_bytes = down.load(Ordering::Relaxed);
+         drop(guard);
+@@ -335,6 +366,10 @@ pub async fn relay(
+         t.attach_aborts(id, vec![t1.abort_handle(), t2.abort_handle()]);
+     }
+ 
++    let cancel = registered
++        .as_ref()
++        .map(|rc| rc.cancel.clone())
++        .unwrap_or_default();
+     let guard = RelayGuard {
+         table: hook.table.clone(),
+         id,
+@@ -344,11 +379,16 @@ pub async fn relay(
+             None
+         },
+         user: hook.user.clone(),
++        cancel: Some(cancel.clone()),
+         t1: Some(t1.abort_handle()),
+         t2: Some(t2.abort_handle()),
+     };
+ 
+-    let _ = tokio::join!(t1, t2);
++    tokio::select! {
++        biased;
++        _ = cancel.cancelled() => {}
++        _ = async { tokio::join!(t1, t2) } => {}
++    }
+     drop(guard);
+     (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed))
+ }
+@@ -724,6 +764,71 @@ mod tests {
+         assert!(table.is_empty());
+     }
+ 
++    /// 回归（#01）：`close_all()` 之后转发任务必须真正退出，不能出现
++    /// "连接表已清空但仍在继续传输"的幽灵连接。
++    ///
++    /// 覆盖两条快速路径：无 QoS 的 `copy_bidirectional_with_sizes` 与
++    /// 有 QoS 的双泵；两者都只靠取消信号退出，没有可中止的独立泵任务。
++    #[tokio::test]
++    async fn close_all_stops_fast_path_relay() {
++        for qos in [false, true] {
++            let table = Arc::new(ConnTable::new());
++            let stats = Arc::new(Stats::default());
++            let meta = ConnMeta {
++                id: 11,
++                inbound: "tun".into(),
++                network: "tcp",
++                host: "unreachable.invalid".into(),
++                dst_port: 443,
++                src: None,
++                process: None,
++                user: None,
++                rule: None,
++                chain: None,
++                start: 0,
++            };
++            let (a1, mut a2) = duplex(4096);
++            let (b1, mut b2) = duplex(4096);
++            let t = table.clone();
++            let hook = RelayHook {
++                table: Some(t),
++                meta: Some(meta),
++                stats: Some(stats.clone()),
++                limiter: qos
++                    .then(|| Arc::new(BandwidthLimiter::from_bytes_per_sec(Some(1e9), Some(1e9)))),
++                ..Default::default()
++            };
++            let handle = tokio::spawn(async move { relay(Box::new(a1), Box::new(b1), hook).await });
++
++            // 先让转发真正跑起来并建立连接表条目
++            a2.write_all(&[7u8; 32]).await.unwrap();
++            let mut buf = [0u8; 32];
++            b2.read_exact(&mut buf).await.unwrap();
++            assert_eq!(table.len(), 1, "转发期间应有连接表条目");
++
++            let closed = table.close_all();
++            assert_eq!(closed, 1);
++            assert!(table.is_empty());
++
++            // 转发任务必须结束：不关闭任何一端也应自行退出
++            tokio::time::timeout(std::time::Duration::from_secs(5), handle)
++                .await
++                .expect("close_all 后转发任务仍在运行")
++                .expect("relay 任务异常");
++            assert!(stats.snapshot().connections == 0, "连接统计应已回收");
++
++            // 关闭后对端不再收到任何数据（无残留转发）
++            let sent = a2.write_all(&[9u8; 16]).await;
++            let after =
++                tokio::time::timeout(std::time::Duration::from_millis(200), b2.read(&mut buf))
++                    .await;
++            assert!(
++                sent.is_err() || matches!(after, Ok(Ok(0)) | Err(_)),
++                "关闭后不应再有字节被转发"
++            );
++        }
++    }
++
+     /// 回归：载荷恰好是 BUF_SIZE 整数倍且发端不关闭连接（请求-响应模式）。
+     /// 旧链读会攒满 2 整块后继续阻塞等第 3 块，数据被扣住不送达 —— 死锁。
+     #[tokio::test]
+diff --git a/crates/vp-protocol/src/inbound/udp_nat.rs b/crates/vp-protocol/src/inbound/udp_nat.rs
+index 654c02c..53ae0d0 100644
+--- a/crates/vp-protocol/src/inbound/udp_nat.rs
++++ b/crates/vp-protocol/src/inbound/udp_nat.rs
+@@ -323,11 +332,14 @@ impl UdpNat {
+         // 判活，drop rx 会让会话在首次扫描即被误删，NAT 表失效后每个上行
+         // 报文都重新建连（服务器主动推送的下行随之全部丢失）
+         let rx_enabled = direct.is_none();
++        let cancel = rc.cancel.clone();
+         tokio::spawn(async move {
+             let mut rx = rx;
+             loop {
+                 tokio::select! {
+                     biased;
++                    // 连接被关闭（kill / close_all / 网络切换）时立即退出并回收会话
++                    _ = cancel.cancelled() => break,
+                     // 出站 → 客户端 (Full-Cone EIF 端点独立过滤，允许对端/任意对等点回包透传)
+                     res = conn.recv() => {
+                         match res {
+diff --git a/crates/vp-tun/src/lib.rs b/crates/vp-tun/src/lib.rs
+index 5e0fe4d..98e9cef 100644
+--- a/crates/vp-tun/src/lib.rs
++++ b/crates/vp-tun/src/lib.rs
+@@ -564,9 +641,12 @@ async fn dispatch_udp(
+         ctx.stats.add_up(n as u64);
+     }
+     let idle_timeout = std::time::Duration::from_secs(60);
++    let cancel = rc.cancel.clone();
+     loop {
+         tokio::select! {
+             biased;
++            // 连接被关闭（kill / close_all / 网络切换）时立即退出，释放出站会话
++            _ = cancel.cancelled() => break,
+             up = udp.read(&mut up_buf) => {
+                 match up {
+                     Ok(0) | Err(_) => break,

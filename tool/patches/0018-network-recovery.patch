@@ -1,0 +1,691 @@
+diff --git a/crates/vp-app/src/lib.rs b/crates/vp-app/src/lib.rs
+index 2bd8833..3b42ef1 100644
+--- a/crates/vp-app/src/lib.rs
++++ b/crates/vp-app/src/lib.rs
+@@ -95,7 +95,12 @@ pub struct TunDataPlane {
+
+ impl TunDataPlane {
+     fn set(&self, handle: &tokio::task::JoinHandle<()>) {
+-        *self.current.lock().unwrap() = Some(handle.abort_handle());
++        let mut slot = self.current.lock().unwrap();
++        if self.is_stopped() {
++            handle.abort();
++        } else {
++            *slot = Some(handle.abort_handle());
++        }
+     }
+
+     fn is_stopped(&self) -> bool {
+@@ -342,42 +347,72 @@ fn spawn_tun_supervisor(
+     health: vp_tun::SharedTunHealth,
+     first: tokio::task::JoinHandle<()>,
+ ) -> (tokio::task::JoinHandle<()>, TunDataPlane) {
++    supervise_tun(ctx.conns.clone(), health, first, move || {
++        tun_in.clone().start_with_handle(ctx.clone())
++    })
++}
++
++fn supervise_tun<F, Fut>(
++    conns: Arc<ConnTable>,
++    health: vp_tun::SharedTunHealth,
++    first: tokio::task::JoinHandle<()>,
++    mut restart: F,
++) -> (tokio::task::JoinHandle<()>, TunDataPlane)
++where
++    F: FnMut() -> Fut + Send + 'static,
++    Fut: std::future::Future<Output = Result<tokio::task::JoinHandle<()>>> + Send,
++{
+     let inner_data_plane = TunDataPlane::default();
+     inner_data_plane.set(&first);
+     let inner = inner_data_plane.clone();
+     let supervisor = tokio::spawn(async move {
+         let mut handle = first;
+-        let mut round: u32 = 0;
++        let mut attempts = 0;
+         loop {
+-            let _ = (&mut handle).await;
+-            // 主动停用（TunDataPlane::stop）会先中止内层数据面，这里不再重建
++            let started = tokio::time::Instant::now();
++            let exit = handle.await;
+             if inner.is_stopped() {
+                 return;
+             }
+-            // 数据面结束：正常停止（abort）时外层任务已被取消，这里只看异常
+-            round += 1;
+-            if round > TUN_RESTART_LIMIT {
+-                warn!("TUN 数据面连续异常退出，停止自动恢复");
+-                return;
++            if started.elapsed() >= std::time::Duration::from_secs(60) {
++                attempts = 0;
+             }
+-            let backoff = tun_restart_backoff(round);
+-            warn!("TUN 数据面退出，{backoff}ms 后第 {round} 次重建");
+-            tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+-            if inner.is_stopped() {
+-                return;
++            {
++                let mut h = health.lock().unwrap();
++                h.running = false;
++                if h.error.is_none() {
++                    h.failures = h.failures.saturating_add(1);
++                    h.error = Some(match exit {
++                        Ok(()) => "TUN 数据面意外停止".into(),
++                        Err(_) => "TUN 数据面任务异常".into(),
++                    });
++                }
+             }
+-            match tun_in.clone().start_with_handle(ctx.clone()).await {
+-                Ok(next) => {
+-                    // 重建出的句柄同样交给共享槽，停用时能中止到它
+-                    inner.set(&next);
+-                    handle = next;
++            conns.close_all();
++            // Only await a newly created task. A failed open has no task to join.
++            loop {
++                if attempts >= TUN_RESTART_LIMIT {
++                    warn!("TUN 数据面无法恢复，通知宿主释放 VPN");
++                    return;
+                 }
+-                Err(e) => {
+-                    if let Ok(mut h) = health.lock() {
+-                        h.error = Some(format!("TUN 数据面重建失败: {e}"));
++                attempts += 1;
++                let delay = std::time::Duration::from_millis(tun_restart_backoff(attempts));
++                tokio::time::sleep(delay).await;
++                if inner.is_stopped() {
++                    return;
++                }
++                match restart().await {
++                    Ok(next) => {
++                        inner.set(&next);
++                        handle = next;
++                        break;
++                    }
++                    Err(e) => {
++                        let mut h = health.lock().unwrap();
+                         h.running = false;
++                        h.failures = h.failures.saturating_add(1);
++                        h.error = Some(format!("TUN 数据面重建失败: {e}"));
+                     }
+-                    warn!("TUN 数据面重建失败: {e}");
+                 }
+             }
+         }
+diff --git a/crates/vp-app/src/tests.rs b/crates/vp-app/src/tests.rs
+index b9e26f1..a5a4815 100644
+--- a/crates/vp-app/src/tests.rs
++++ b/crates/vp-app/src/tests.rs
+@@ -2013,3 +2013,61 @@ async fn tun_data_plane_stop_aborts_inner_handle() {
+     // 槽已清空，重复 stop 不出错
+     slot.stop();
+ }
++
++#[cfg(unix)]
++#[tokio::test]
++async fn supervisor_exhausts_retries_without_repolling_finished_task() {
++    let app = App::start(CFG, Format::Yaml, &std::env::temp_dir(), false).await.unwrap();
++    let ctx = InboundCtx {
++        router: app.router.clone(),
++        stats: app.stats.clone(),
++        conns: app.conns.clone(),
++    };
++    let cfg = vp_tun::TunConfig { fd: Some(-1), ..Default::default() };
++    let tun = Arc::new(vp_tun::TunInbound::new(cfg, "tun"));
++    let health = tun.health();
++    let (task, _) = spawn_tun_supervisor(tun, ctx, health.clone(), tokio::spawn(async {}));
++    tokio::time::timeout(std::time::Duration::from_secs(12), task).await.unwrap().unwrap();
++    let state = health.lock().unwrap();
++    assert!(!state.running);
++    assert_eq!(state.failures, TUN_RESTART_LIMIT + 1);
++    assert!(state.error.as_ref().unwrap().contains("重建失败"));
++}
++
++#[tokio::test]
++async fn stop_wins_against_late_device_creation() {
++    let slot = TunDataPlane::default();
++    slot.stop();
++    let task = tokio::spawn(std::future::pending::<()>());
++    slot.set(&task);
++    assert!(task.await.unwrap_err().is_cancelled());
++}
++
++#[tokio::test]
++async fn supervisor_recovers_after_failed_open_and_stops_cleanly() {
++    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
++    let mut attempts = 0;
++    let (task, slot) = supervise_tun(
++        Arc::new(ConnTable::new()),
++        vp_tun::new_tun_health(),
++        tokio::spawn(async {}),
++        move || {
++            attempts += 1;
++            let n = attempts;
++            let tx = tx.clone();
++            async move {
++                if n == 1 {
++                    return Err(Error::Other("first open failed".into()));
++                }
++                Ok(tokio::spawn(async move {
++                    tx.send(n).await.unwrap();
++                    std::future::pending::<()>().await;
++                }))
++            }
++        },
++    );
++    let opened = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await.unwrap();
++    assert_eq!(opened, Some(2));
++    slot.stop();
++    tokio::time::timeout(std::time::Duration::from_secs(1), task).await.unwrap().unwrap();
++}
+diff --git a/crates/vp-core/src/sniff.rs b/crates/vp-core/src/sniff.rs
+index 03f2ecc..9d7b285 100644
+--- a/crates/vp-core/src/sniff.rs
++++ b/crates/vp-core/src/sniff.rs
+@@ -510,10 +510,7 @@ pub fn parse_http_host(buf: &[u8]) -> Option<String> {
+ /// 异步窥探流首包：读取至多 4KB 数据并在限定超时时间内解析 SNI / Host；
+ /// 扩容至 4KB 可无损容纳现代 Chrome 124+ 携带后量子（Post-Quantum Kyber / ML-KEM-768）与 ECH 的膨胀 ClientHello。
+ /// 无论是否匹配成功，均返回还原后的无损 `Box<dyn ProxyStream>`。
+-/// TCP 首包嗅探 + 短缓存兜底，返回 `(域名, 是否来自缓存, 流)`。
+-///
+-/// 顺序永远是"先嗅探本次连接，嗅不到才查缓存"：共享 IP 上复用别的连接的
+-/// 嗅探结论会直接把流量分到错误的出站。缓存条目只在成功嗅到域名时写入。
++/// 共享 IP 上其他连接的域名不能作为当前连接目标。保留原 API 返回结构。
+ pub async fn sniff_tcp_stream_cached(
+     stream: Box<dyn ProxyStream>,
+     dst_ip: IpAddr,
+@@ -524,9 +521,7 @@ pub async fn sniff_tcp_stream_cached(
+         sniff_cache_put(SniffProto::Tcp, dst_ip, dst_port, domain.clone());
+         return (Some(domain), false, peeked);
+     }
+-    let cached = sniff_cache_get(SniffProto::Tcp, dst_ip, dst_port);
+-    let from_cache = cached.is_some();
+-    (cached, from_cache, peeked)
++    (None, false, peeked)
+ }
+
+ pub async fn sniff_stream(
+@@ -578,12 +573,12 @@ mod tests {
+         // TCP 的结论不能给 QUIC 用
+         assert_eq!(sniff_cache_get(SniffProto::Udp, ip, 443), None);
+
+-        // 本次嗅不到（客户端没发言）才回落到缓存
++        // 当前连接未发言，不能复用共享 IP 的其他域名
+         let (client, server) = tokio::io::duplex(4096);
+         let (domain, from_cache, _peeked) =
+             sniff_tcp_stream_cached(Box::new(server), ip, 443).await;
+-        assert_eq!(domain.as_deref(), Some("second.example"));
+-        assert!(from_cache);
++        assert!(domain.is_none());
++        assert!(!from_cache);
+         drop(client);
+
+         // 清理后不再兜底
+diff --git a/crates/vp-ffi/src/lib.rs b/crates/vp-ffi/src/lib.rs
+index 1f996ba..fb9a4d9 100644
+--- a/crates/vp-ffi/src/lib.rs
++++ b/crates/vp-ffi/src/lib.rs
+@@ -256,6 +256,17 @@ pub extern "system" fn Java_com_vpcore_VPCore_cancelStartup(
+     }
+ }
+
++#[cfg(target_os = "android")]
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_vpcore_VPCore_tunTerminated(
++    _env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void,
++) -> u8 {
++    let guard = GLOBAL_CORE.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(core) = guard.as_ref() else { return 1 };
++    let tun = core.app.tun_runtime.read().unwrap_or_else(|e| e.into_inner());
++    u8::from(tun.as_ref().is_none_or(|rt| rt.data_plane.is_finished()))
++}
++
+ #[cfg(target_os = "android")]
+ #[unsafe(no_mangle)]
+ pub extern "system" fn Java_com_vpcore_VPCore_attachTun(
+diff --git a/crates/vp-protocol/src/inbound/udp_nat.rs b/crates/vp-protocol/src/inbound/udp_nat.rs
+index 53ae0d0..b13d11a 100644
+--- a/crates/vp-protocol/src/inbound/udp_nat.rs
++++ b/crates/vp-protocol/src/inbound/udp_nat.rs
+@@ -28,6 +28,7 @@ const NAT_SHARDS: usize = 16;
+
+ /// 直发句柄计数包装：直发路径的上行数据报绕过 mpsc 中继臂，在此处入账
+ struct CountingPacketSend {
++    cancel: vp_core::CancelToken,
+     inner: Arc<dyn PacketSend>,
+     up: Arc<std::sync::atomic::AtomicU64>,
+     stats: Arc<Stats>,
+@@ -37,7 +38,11 @@ struct CountingPacketSend {
+ impl PacketSend for CountingPacketSend {
+     async fn send(&self, pkt: &UdpPacket) -> Result<()> {
+         let n = pkt.data.len() as u64;
+-        let res = self.inner.send(pkt).await;
++        let res = tokio::select! {
++            biased;
++            _ = self.cancel.cancelled() => return Err(vp_common::Error::Other("UDP session closed".into())),
++            result = self.inner.send(pkt) => result,
++        };
+         if res.is_ok() {
+             self.up.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+             self.stats.add_up(n);
+@@ -170,22 +175,7 @@ impl UdpNat {
+             .or_else(|| vp_dns::reverse_fake_ip(pkt.dst.ip()))
+             .or_else(|| {
+                 if matches!(dst_port, 443 | 8443 | 2053 | 2083 | 2087 | 2096) {
+-                    // QUIC SNI 嗅探：当前数据报能解密就自己拿，拿不到才用短缓存兜底。
+-                    // 缓存按 UDP 独立存放，不会复用同端口 TCP 的结论。
+-                    if let Some(d) = vp_core::sniff::sniff_quic_sni(&pkt.data) {
+-                        vp_core::sniff::sniff_cache_put(
+-                            vp_core::SniffProto::Udp,
+-                            pkt.dst.ip(),
+-                            dst_port,
+-                            d.clone(),
+-                        );
+-                        return Some(d);
+-                    }
+-                    vp_core::sniff::sniff_cache_get(
+-                        vp_core::SniffProto::Udp,
+-                        pkt.dst.ip(),
+-                        dst_port,
+-                    )
++                    vp_core::sniff::sniff_quic_sni(&pkt.data)
+                 } else {
+                     None
+                 }
+@@ -310,6 +300,7 @@ impl UdpNat {
+         // 包一层计数器——直发路径的上行数据报绕过 mpsc 中继臂，在此处入账
+         let direct = conn.send_handle().map(|inner| {
+             Arc::new(CountingPacketSend {
++                cancel: rc.cancel.clone(),
+                 inner,
+                 up: rc.up.clone(),
+                 stats: stats.clone(),
+@@ -334,62 +325,67 @@ impl UdpNat {
+         let rx_enabled = direct.is_none();
+         let cancel = rc.cancel.clone();
+         tokio::spawn(async move {
+-            let mut rx = rx;
+-            loop {
+-                tokio::select! {
+-                    biased;
+-                    // 连接被关闭（kill / close_all / 网络切换）时立即退出并回收会话
+-                    _ = cancel.cancelled() => break,
+-                    // 出站 → 客户端 (Full-Cone EIF 端点独立过滤，允许对端/任意对等点回包透传)
+-                    res = conn.recv() => {
+-                        match res {
+-                            Ok(pkt) => {
+-                                // RRL 防反射放大检查：超速则丢弃以遏制放大效应
+-                                if let Some(ref g) = this.gate {
+-                                    match g.check_rrl(client.ip()) {
+-                                        vp_core::RrlDecision::Drop => continue,
+-                                        vp_core::RrlDecision::Allow | vp_core::RrlDecision::Slip => {}
++            let forward = async {
++                let mut rx = rx;
++                loop {
++                    tokio::select! {
++                        // 出站 → 客户端 (Full-Cone EIF 端点独立过滤，允许对端/任意对等点回包透传)
++                        res = conn.recv() => {
++                            match res {
++                                Ok(pkt) => {
++                                    // RRL 防反射放大检查：超速则丢弃以遏制放大效应
++                                    if let Some(ref g) = this.gate {
++                                        match g.check_rrl(client.ip()) {
++                                            vp_core::RrlDecision::Drop => continue,
++                                            vp_core::RrlDecision::Allow | vp_core::RrlDecision::Slip => {}
++                                        }
++                                    }
++                                    if let Some(f) = &reply_formatter {
++                                        let payload = f(pkt.src, &pkt.data);
++                                        if relay.send_to(&payload, client).await.is_err() { continue; }
++                                    } else {
++                                        if relay.send_to(&pkt.data, client).await.is_err() { continue; }
+                                     }
++                                    rc.down.fetch_add(
++                                        pkt.data.len() as u64,
++                                        std::sync::atomic::Ordering::Relaxed,
++                                    );
++                                    stats.add_down(pkt.data.len() as u64);
+                                 }
+-                                if let Some(f) = &reply_formatter {
+-                                    let payload = f(pkt.src, &pkt.data);
+-                                    let _ = relay.send_to(&payload, client).await;
+-                                } else {
+-                                    let _ = relay.send_to(&pkt.data, client).await;
++                                Err(e) => {
++                                    tracing::debug!("udp 回包失败: {e}");
++                                    break;
+                                 }
+-                                rc.down.fetch_add(
+-                                    pkt.data.len() as u64,
+-                                    std::sync::atomic::Ordering::Relaxed,
+-                                );
+-                                stats.add_down(pkt.data.len() as u64);
+-                            }
+-                            Err(e) => {
+-                                tracing::debug!("udp 回包失败: {e}");
+-                                break;
+                             }
+                         }
+-                    }
+-                    // 客户端 → 出站（直发句柄存在时上行已旁路，此臂禁用；
+-                    // rx 仍持有以维持 GC 判活，channel 恒空零开销）
+-                    out = async { rx.recv().await }, if rx_enabled => {
+-                        match out {
+-                            Some(pkt) => {
+-                                if conn.send(&pkt).await.is_err() {
+-                                    break;
++                        // 客户端 → 出站（直发句柄存在时上行已旁路，此臂禁用；
++                        // rx 仍持有以维持 GC 判活，channel 恒空零开销）
++                        out = async { rx.recv().await }, if rx_enabled => {
++                            match out {
++                                Some(pkt) => {
++                                    if conn.send(&pkt).await.is_err() {
++                                        break;
++                                    }
++                                    rc.up.fetch_add(
++                                        pkt.data.len() as u64,
++                                        std::sync::atomic::Ordering::Relaxed,
++                                    );
++                                    stats.add_up(pkt.data.len() as u64);
+                                 }
+-                                rc.up.fetch_add(
+-                                    pkt.data.len() as u64,
+-                                    std::sync::atomic::Ordering::Relaxed,
+-                                );
+-                                stats.add_up(pkt.data.len() as u64);
++                                None => break,
+                             }
+-                            None => break,
+                         }
++                        // 智能双模空闲超时回收
++                        _ = tokio::time::sleep(idle_timeout) => break,
+                     }
+-                    // 智能双模空闲超时回收
+-                    _ = tokio::time::sleep(idle_timeout) => break,
+                 }
++            };
++            tokio::select! {
++                biased;
++                _ = cancel.cancelled() => {}
++                _ = forward => {}
+             }
++            cancel.cancel();
+             debug!("udp 会话回收: {} -> {dst_key}", client);
+             this.ctx.conns.remove(rc.id);
+             let key = SessionKey {
+@@ -409,6 +405,37 @@ mod tests {
+     use super::*;
+     use tokio::sync::mpsc;
+
++    #[tokio::test]
++    async fn cancel_interrupts_blocked_direct_send_without_accounting() {
++        struct Blocked;
++        #[async_trait::async_trait]
++        impl PacketSend for Blocked {
++            async fn send(&self, _: &UdpPacket) -> Result<()> {
++                std::future::pending().await
++            }
++        }
++        let sender = CountingPacketSend {
++            inner: Arc::new(Blocked),
++            cancel: vp_core::CancelToken::new(),
++            up: Arc::default(),
++            stats: Arc::default(),
++        };
++        let pkt = UdpPacket {
++            src: "127.0.0.1:1000".parse().unwrap(),
++            dst: "127.0.0.1:2000".parse().unwrap(),
++            data: bytes::Bytes::from_static(b"blocked"),
++        };
++        let send = sender.send(&pkt);
++        tokio::pin!(send);
++        tokio::select! {
++            biased;
++            _ = &mut send => panic!("send completed before cancellation"),
++            _ = tokio::task::yield_now() => sender.cancel.cancel(),
++        }
++        assert!(tokio::time::timeout(Duration::from_secs(1), send).await.unwrap().is_err());
++        assert_eq!(sender.stats.snapshot().upload, 0);
++    }
++
+     #[test]
+     fn test_dual_mode_timeout_constants() {
+         assert_eq!(DNS_IDLE_TIMEOUT, Duration::from_secs(5));
+diff --git a/crates/vp-tun/src/lib.rs b/crates/vp-tun/src/lib.rs
+index 98e9cef..f466982 100644
+--- a/crates/vp-tun/src/lib.rs
++++ b/crates/vp-tun/src/lib.rs
+@@ -326,6 +326,63 @@ async fn create_tun_device(cfg: &TunConfig) -> Result<Box<dyn vp_core::ProxyStre
+     Ok(Box::new(vp_core::stream::Opaque(dev)))
+ }
+
++// ipstack only selects successful reads. Signal EOF and device errors to
++// the owner as well, so a broken fd cannot leave accept() waiting forever.
++struct WatchedTun<D> {
++    dev: D,
++    failed: Option<tokio::sync::oneshot::Sender<String>>,
++}
++
++impl<D: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WatchedTun<D> {
++    fn poll_read(
++        self: std::pin::Pin<&mut Self>,
++        cx: &mut std::task::Context<'_>,
++        buf: &mut tokio::io::ReadBuf<'_>,
++    ) -> std::task::Poll<std::io::Result<()>> {
++        use std::task::Poll;
++        let this = self.get_mut();
++        let before = buf.remaining();
++        let result = std::pin::Pin::new(&mut this.dev).poll_read(cx, buf);
++        let reason = match &result {
++            Poll::Ready(Ok(())) if before > 0 && before == buf.remaining() => "TUN EOF".into(),
++            Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
++                cx.waker().wake_by_ref();
++                return Poll::Pending;
++            }
++            Poll::Ready(Err(e)) => format!("TUN read: {e}"),
++            _ => return result,
++        };
++        if let Some(tx) = this.failed.take() {
++            let _ = tx.send(reason);
++        }
++        Poll::Pending
++    }
++}
++
++impl<D: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WatchedTun<D> {
++    fn poll_write(
++        self: std::pin::Pin<&mut Self>,
++        cx: &mut std::task::Context<'_>,
++        buf: &[u8],
++    ) -> std::task::Poll<std::io::Result<usize>> {
++        std::pin::Pin::new(&mut self.get_mut().dev).poll_write(cx, buf)
++    }
++
++    fn poll_flush(
++        self: std::pin::Pin<&mut Self>,
++        cx: &mut std::task::Context<'_>,
++    ) -> std::task::Poll<std::io::Result<()>> {
++        std::pin::Pin::new(&mut self.get_mut().dev).poll_flush(cx)
++    }
++
++    fn poll_shutdown(
++        self: std::pin::Pin<&mut Self>,
++        cx: &mut std::task::Context<'_>,
++    ) -> std::task::Poll<std::io::Result<()>> {
++        std::pin::Pin::new(&mut self.get_mut().dev).poll_shutdown(cx)
++    }
++}
++
+ #[allow(clippy::too_many_arguments)]
+ async fn run_with_device<D>(
+     cfg: TunConfig,
+@@ -352,16 +409,16 @@ where
+     tcp_cfg.read_buffer_size = 256 * 1024;
+     tcp_cfg.max_unacked_bytes = 1024 * 1024;
+     stack_cfg.with_tcp_config(tcp_cfg);
+-    let mut stack = IpStack::new(stack_cfg, dev);
++    let (tx, mut failure) = tokio::sync::oneshot::channel();
++    let mut stack = IpStack::new(stack_cfg, WatchedTun { dev, failed: Some(tx) });
+
+     loop {
+-        let stream = match stack.accept().await {
+-            Ok(s) => s,
+-            Err(e) => {
+-                warn!("ipstack accept 失败: {e}");
+-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+-                continue;
++        let stream = tokio::select! {
++            reason = &mut failure => {
++                return Err(Error::Other(reason.unwrap_or_else(|_| "TUN driver stopped".into())));
+             }
++            // ipstack 1.0.1 returns AcceptError only when its channel is closed.
++            stream = stack.accept() => stream.map_err(|e| Error::Other(format!("TUN accept: {e}")))?,
+         };
+         let ctx = ctx.clone();
+         let tag = tag.clone();
+@@ -562,13 +619,6 @@ async fn dispatch_udp(
+                 );
+             }
+         }
+-        if domain.is_none() {
+-            domain =
+-                vp_core::sniff::sniff_cache_get(vp_core::SniffProto::Udp, dst_ip, sess.dst.port);
+-            if let Some(d) = &domain {
+-                debug!("tun quic sniff: 缓存兜底 {} -> {}", sess.dst, d);
+-            }
+-        }
+         if let Some(domain) = domain {
+             sess.dst.host = vp_common::Host::Domain(domain);
+         }
+@@ -626,63 +676,67 @@ async fn dispatch_udp(
+         vp_common::Host::Ip(ip) => SocketAddr::new(*ip, sess.dst.port),
+         vp_common::Host::Domain(_) => SocketAddr::new(udp.peer_addr().ip(), sess.dst.port),
+     };
+-    if let Some(n) = first_n {
+-        let pkt = UdpPacket {
+-            src: dst_addr,
+-            dst: dst_addr,
+-            data: up_buf[..n].to_vec().into(),
+-        };
+-        if conn.send(&pkt).await.is_err() {
+-            ctx.conns.remove(rc.id);
+-            return Ok(());
+-        }
+-        rc.up
+-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+-        ctx.stats.add_up(n as u64);
+-    }
+-    let idle_timeout = std::time::Duration::from_secs(60);
++    // Cancel the entire session, including the first send and blocked writes.
+     let cancel = rc.cancel.clone();
+-    loop {
+-        tokio::select! {
+-            biased;
+-            // 连接被关闭（kill / close_all / 网络切换）时立即退出，释放出站会话
+-            _ = cancel.cancelled() => break,
+-            up = udp.read(&mut up_buf) => {
+-                match up {
+-                    Ok(0) | Err(_) => break,
+-                    Ok(n) => {
+-                        let pkt = UdpPacket {
+-                            src: dst_addr,
+-                            dst: dst_addr,
+-                            data: up_buf[..n].to_vec().into(),
+-                        };
+-                        if conn.send(&pkt).await.is_err() {
+-                            break;
++    let forward = async {
++        if let Some(n) = first_n {
++            let pkt = UdpPacket {
++                src: dst_addr,
++                dst: dst_addr,
++                data: up_buf[..n].to_vec().into(),
++            };
++            if conn.send(&pkt).await.is_err() {
++                return;
++            }
++            rc.up
++                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
++            ctx.stats.add_up(n as u64);
++        }
++        let idle_timeout = std::time::Duration::from_secs(60);
++        loop {
++            tokio::select! {
++                up = udp.read(&mut up_buf) => {
++                    match up {
++                        Ok(0) | Err(_) => break,
++                        Ok(n) => {
++                            let pkt = UdpPacket {
++                                src: dst_addr,
++                                dst: dst_addr,
++                                data: up_buf[..n].to_vec().into(),
++                            };
++                            if conn.send(&pkt).await.is_err() {
++                                break;
++                            }
++                            rc.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
++                            ctx.stats.add_up(n as u64);
+                         }
+-                        rc.up.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+-                        ctx.stats.add_up(n as u64);
+                     }
+                 }
+-            }
+-            r = conn.recv() => {
+-                match r {
+-                    Ok(pkt) => {
+-                        use tokio::io::AsyncWriteExt;
+-                        if udp.write_all(&pkt.data).await.is_err() {
+-                            break;
++                r = conn.recv() => {
++                    match r {
++                        Ok(pkt) => {
++                            use tokio::io::AsyncWriteExt;
++                            if udp.write_all(&pkt.data).await.is_err() {
++                                break;
++                            }
++                            rc.down
++                                .fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
++                            ctx.stats.add_down(pkt.data.len() as u64);
+                         }
+-                        rc.down
+-                            .fetch_add(pkt.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+-                        ctx.stats.add_down(pkt.data.len() as u64);
++                        Err(_) => break,
+                     }
+-                    Err(_) => break,
+                 }
+-            }
+-            _ = tokio::time::sleep(idle_timeout) => {
+-                // 超过 60 秒无双向数据报，自动退出并释放 UDP 会话
+-                break;
++                _ = tokio::time::sleep(idle_timeout) => {
++                    // 超过 60 秒无双向数据报，自动退出并释放 UDP 会话
++                    break;
++                }
+             }
+         }
++    };
++    tokio::select! {
++        biased;
++        _ = cancel.cancelled() => {}
++        _ = forward => {}
+     }
+     ctx.conns.remove(rc.id);
+     Ok(())
+@@ -948,3 +1002,16 @@ mod tests {
+         assert!(!h.lock().unwrap().running);
+     }
+ }
++
++#[tokio::test]
++async fn tun_eof_notifies_supervisor() {
++    let (dev, peer) = tokio::io::duplex(32);
++    let (tx, rx) = tokio::sync::oneshot::channel();
++    let mut stack = IpStack::new(IpStackConfig::default(), WatchedTun { dev, failed: Some(tx) });
++    drop(peer);
++    tokio::select! {
++        reason = rx => assert_eq!(reason.unwrap(), "TUN EOF"),
++        _ = stack.accept() => panic!("unexpected stream"),
++        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("silent EOF"),
++    }
++}

@@ -1,0 +1,45 @@
+--- a/crates/vp-app/src/api.rs
++++ b/crates/vp-app/src/api.rs
+@@ -175,8 +175,14 @@
+         }
+     }
+     let router = st.router.current();
+-    let decoded_path = url_decode(&req.path);
+-    let segs: Vec<&str> = decoded_path.trim_matches('/').split('/').collect();
++    // 先按原始路径分段，再逐段解码。否则组/节点名中的 %2F 会先被解成
++    // '/' 再参与 split，PUT /proxies/<name> 会多出路径段并直接 404。
++    let segments: Vec<String> = req.path
++        .trim_matches('/')
++        .split('/')
++        .map(url_decode)
++        .collect();
++    let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
+ 
+     match (req.method.as_str(), segs.as_slice()) {
+         ("GET", ["version"]) => {
+diff --git a/crates/vp-app/src/api/tests.rs b/crates/vp-app/src/api/tests.rs
+index e9cf60d..2435d69 100644
+--- a/crates/vp-app/src/api/tests.rs
++++ b/crates/vp-app/src/api/tests.rs
+@@ -21,6 +21,9 @@ proxy-groups:
+   - name: PROXY
+     type: select
+     proxies: [DIRECT]
++  - name: "G/1"
++    type: select
++    proxies: [DIRECT]
+ rules: ['MATCH,PROXY']
+ "#
+     );
+@@ -98,6 +101,11 @@ rules: ['MATCH,PROXY']
+     assert_eq!(resp.0, 200);
+     assert!(resp.1.contains("PROXY"));
+ 
++    // 组名包含斜杠时，%2F 必须保持在单个路径段内
++    let resp = http_get(&ctl_addr, "/proxies/G%2F1", Some("s3cret")).await;
++    assert_eq!(resp.0, 200);
++    assert!(resp.1.contains("G/1"));
++
+     // GET /configs 初始模式应为 rule
+     let resp = http_get(&ctl_addr, "/configs", Some("s3cret")).await;
+     assert_eq!(resp.0, 200);

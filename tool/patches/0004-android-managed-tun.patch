@@ -1,0 +1,682 @@
+# Superseded by vp_core v1.7.11 upstream Android start-time TUN support.
+# Retained as historical reference only; do not apply to v1.7.11.
+--- a/crates/vp-app/src/lib.rs
++++ b/crates/vp-app/src/lib.rs
+@@ -105,5 +105,5 @@
+ /// 失败时保持原状（旧配置、旧 TUN 状态原样保留），由调用方向控制端回报错误。
+ pub async fn sync_tun_state(
+-    tun_runtime: &Arc<RwLock<Option<TunRuntime>>>,
++    tun_runtime: &Option<Arc<RwLock<Option<TunRuntime>>>>,
+     router: &Arc<RouterHandle>,
+     stats: &Arc<Stats>,
+@@ -112,4 +112,6 @@
+     new_cfg: &vp_config::Config,
+ ) -> Result<()> {
++    // VpnService exclusively manages its TUN, including while detached.
++    let Some(tun_runtime) = tun_runtime else { return Ok(()) };
+     let want_on = new_cfg.tun.as_ref().map(|t| t.enable).unwrap_or(false);
+     let is_on = tun_runtime.read().unwrap().is_some();
+@@ -123,5 +125,5 @@
+             conns: conns.clone(),
+         };
+-        let rt = start_tun_runtime(new_cfg, dns.clone(), ctx).await?;
++        let rt = start_tun_runtime(new_cfg, dns.clone(), ctx, None).await?;
+         info!("TUN 模式已热开启（无重启）");
+         *tun_runtime.write().unwrap() = Some(rt);
+@@ -165,4 +167,5 @@
+     dns: Arc<Resolver>,
+     ctx: InboundCtx,
++    device: Option<(Box<dyn vp_core::ProxyStream>, tokio::runtime::Handle)>,
+ ) -> Result<TunRuntime> {
+     let tun_cfg = cfg
+@@ -188,5 +191,5 @@
+             }
+         };
+-    let dns_handle = if cfg.dns.listen.is_none() {
++    let dns_handle = if device.is_none() && cfg.dns.listen.is_none() {
+         let dns_listen: std::net::SocketAddr = "0.0.0.0:53".parse().unwrap();
+         let dns_srv = vp_dns::DnsServer::new(
+@@ -246,8 +249,8 @@
+     }
+ 
+-    let data_plane = tun_in
+-        .clone()
+-        .start_with_handle(ctx)
+-        .await
++    let data_plane = match device {
++        Some((dev, core)) => tun_in.start_with_device(ctx, dev, Some(core)),
++        None => tun_in.start_with_handle(ctx).await,
++    }
+         .map_err(|e| Error::Other(format!("TUN 启动失败（需要管理员权限）: {e}")))?;
+     info!("TUN 模式已启动（{}）", tun_cfg.address);
+@@ -313,5 +316,5 @@
+     pub config_meta: Arc<RwLock<Option<ConfigMeta>>>,
+     /// TUN 运行时：Some = TUN 已启用。热重载按配置差量动态增删（免重启热切换）。
+-    pub tun_runtime: Arc<RwLock<Option<TunRuntime>>>,
++    pub tun_runtime: Option<Arc<RwLock<Option<TunRuntime>>>>,
+     /// TUN 运行健康状态
+     pub tun_status: Arc<RwLock<TunStatus>>,
+@@ -368,4 +371,42 @@
+         }
+         Ok(app)
++    }
++
++    #[cfg(target_os = "android")]
++    pub async fn start_android_core(
++        text: &str,
++        fmt: Format,
++        base_dir: &Path,
++        cfg: vp_config::Config,
++    ) -> Result<Arc<App>> {
++        vp_config::validate::validate(&cfg)
++            .map_err(|errors| Error::Config(errors.join("; ")))?;
++        let meta = ConfigMeta {
++            path: None,
++            text: text.to_owned(),
++            fmt,
++            base_dir: base_dir.to_owned(),
++        };
++        let app = Self::assemble_cfg(cfg, base_dir.to_owned(), true, Some(meta), true).await?;
++        app.start_background_tasks();
++        Ok(app)
++    }
++
++    /// Called on the attachment's executor with a VpnService device. The
++    /// router, counters and resolver are shared with the running core.
++    #[cfg(target_os = "android")]
++    pub async fn start_android_tun(
++        &self,
++        cfg: &vp_config::Config,
++        fd: std::os::fd::OwnedFd,
++        core: tokio::runtime::Handle,
++    ) -> Result<TunRuntime> {
++        let dev = vp_tun::android_device(fd)?;
++        let ctx = InboundCtx {
++            router: self.router.clone(),
++            stats: self.stats.clone(),
++            conns: self.conns.clone(),
++        };
++        start_tun_runtime(cfg, self.dns.clone(), ctx, Some((dev, core))).await
+     }
+ 
+@@ -545,5 +586,5 @@
+             )));
+         }
+-        let app = Self::assemble_cfg(cfg, base_dir.to_path_buf(), start_listeners, None).await?;
++        let app = Self::assemble_cfg(cfg, base_dir.to_path_buf(), start_listeners, None, false).await?;
+         if start_listeners {
+             app.start_background_tasks();
+@@ -579,5 +620,5 @@
+             base_dir: base_dir.clone(),
+         };
+-        Self::assemble_cfg(cfg, base_dir, start_listeners, Some(meta)).await
++        Self::assemble_cfg(cfg, base_dir, start_listeners, Some(meta), false).await
+     }
+ 
+@@ -587,4 +628,5 @@
+         start_listeners: bool,
+         initial_meta: Option<ConfigMeta>,
++        vpn_service: bool,
+     ) -> Result<Arc<App>> {
+         let t_start = std::time::Instant::now();
+@@ -1182,5 +1224,5 @@
+             let mut tun_st = TunStatus::default();
+             // TUN 模式
+-            if let Some(tun_cfg) = &cfg.tun {
++            if let Some(tun_cfg) = cfg.tun.as_ref().filter(|_| !vpn_service) {
+                 tun_st.enabled = tun_cfg.enable;
+                 if tun_cfg.enable {
+@@ -1190,5 +1232,5 @@
+                         conns: conns.clone(),
+                     };
+-                    match start_tun_runtime(&cfg, dns.clone(), ctx).await {
++                    match start_tun_runtime(&cfg, dns.clone(), ctx, None).await {
+                         Ok(rt) => {
+                             tun_st.running = true;
+@@ -1223,5 +1265,5 @@
+ 
+         // TUN 运行时：App 与外部控制器共享同一份（热重载差量同步用）
+-        let tun_runtime = Arc::new(RwLock::new(tun_runtime_opt));
++        let tun_runtime = (!vpn_service).then(|| Arc::new(RwLock::new(tun_runtime_opt)));
+ 
+         // 控制器
+--- a/crates/vp-app/src/api.rs
++++ b/crates/vp-app/src/api.rs
+@@ -32,5 +32,5 @@
+     pub config_meta: Arc<RwLock<Option<crate::ConfigMeta>>>,
+     /// TUN 运行时：PUT /configs 热重载按配置差量动态启停 TUN（免重启热切换）
+-    pub tun_runtime: Arc<RwLock<Option<crate::TunRuntime>>>,
++    pub tun_runtime: Option<Arc<RwLock<Option<crate::TunRuntime>>>>,
+     /// TUN 实时运行状态
+     pub tun_status: Arc<RwLock<crate::TunStatus>>,
+--- a/crates/vp-tun/src/lib.rs
++++ b/crates/vp-tun/src/lib.rs
+@@ -21,4 +21,9 @@
+ use vp_core::stream::UdpPacket;
+ use vp_dns::{FakeIpPool, Resolver};
++
++#[cfg(target_os = "android")]
++mod android;
++#[cfg(target_os = "android")]
++pub use android::android_device;
+ 
+ pub mod auto_route;
+@@ -128,7 +133,17 @@
+         ctx: InboundCtx,
+     ) -> Result<tokio::task::JoinHandle<()>> {
++        let dev = create_tun_device(&self.cfg).await?;
++        self.start_with_device(ctx, dev, None)
++    }
++
++    pub fn start_with_device(
++        self: Arc<Self>,
++        ctx: InboundCtx,
++        dev: Box<dyn vp_core::ProxyStream>,
++        core: Option<tokio::runtime::Handle>,
++    ) -> Result<tokio::task::JoinHandle<()>> {
+         let tag = self.tag.clone();
+         let cfg = self.cfg.clone();
+-        let dev = create_tun_device(&cfg).await?;
++        let stack_cfg = stack_config(cfg.mtu)?;
+         let pool = match &self.pool {
+             Some(p) => p.clone(),
+@@ -148,5 +163,5 @@
+         );
+         Ok(tokio::spawn(async move {
+-            if let Err(e) = run_with_device(cfg, tag, ctx, pool, resolver, filter, ipv6, dev).await
++            if let Err(e) = run_with_device(cfg, stack_cfg, tag, ctx, pool, resolver, filter, ipv6, dev, core).await
+             {
+                 warn!("TUN 数据面退出: {e}");
+@@ -256,21 +271,8 @@
+ }
+ 
+-#[allow(clippy::too_many_arguments)]
+-async fn run_with_device<D>(
+-    cfg: TunConfig,
+-    tag: Arc<str>,
+-    ctx: InboundCtx,
+-    pool: Arc<FakeIpPool>,
+-    resolver: Arc<Resolver>,
+-    filter: Arc<Vec<String>>,
+-    ipv6: bool,
+-    dev: D,
+-) -> Result<()>
+-where
+-    D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+-{
++fn stack_config(mtu: u16) -> Result<IpStackConfig> {
+     let mut stack_cfg = IpStackConfig::default();
+     stack_cfg
+-        .mtu(cfg.mtu)
++        .mtu(mtu)
+         .map_err(|e| Error::Config(format!("MTU 非法: {e}")))?;
+     stack_cfg.packet_information(false);
+@@ -282,4 +284,23 @@
+     tcp_cfg.max_unacked_bytes = 1024 * 1024;
+     stack_cfg.with_tcp_config(tcp_cfg);
++    Ok(stack_cfg)
++}
++
++#[allow(clippy::too_many_arguments)]
++async fn run_with_device<D>(
++    cfg: TunConfig,
++    stack_cfg: IpStackConfig,
++    tag: Arc<str>,
++    ctx: InboundCtx,
++    pool: Arc<FakeIpPool>,
++    resolver: Arc<Resolver>,
++    filter: Arc<Vec<String>>,
++    ipv6: bool,
++    dev: D,
++    core: Option<tokio::runtime::Handle>,
++) -> Result<()>
++where
++    D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
++{
+     let mut stack = IpStack::new(stack_cfg, dev);
+ 
+@@ -299,4 +320,5 @@
+         let filter = filter.clone();
+         let dns_hijack = cfg.dns_hijack;
++        let core = core.clone();
+         tokio::spawn(async move {
+             match stream {
+@@ -312,5 +334,6 @@
+                     let src = Some(tcp.local_addr());
+                     let sess = Session::new_tcp(tag.clone(), src, dst.clone());
+-                    dispatch_tcp(&ctx, sess, Box::new(vp_core::stream::Opaque(tcp))).await;
++                    let flow = dispatch_tcp(&ctx, sess, Box::new(vp_core::stream::Opaque(tcp)));
++                    on_core(&core, flow).await;
+                 }
+                 IpStackStream::Udp(udp) => {
+@@ -329,5 +352,5 @@
+                     let src = Some(udp.local_addr());
+                     let sess = Session::new_udp(tag.clone(), src, dst.clone());
+-                    if let Err(e) = dispatch_udp(&ctx, sess, udp).await {
++                    if let Err(e) = on_core(&core, dispatch_udp(&ctx, sess, udp)).await {
+                         debug!("tun udp 分发失败: {e}");
+                     }
+@@ -354,4 +377,16 @@
+         });
+     }
++}
++
++// A Hysteria/QUIC or mux outbound can lazily create a shared socket and spawn
++// its driver on first use. Bind these resources to the *core* reactor, even
++// when a TUN flow is their first user. The flow itself is still polled and
++// cancelled by the attachment executor. Never hold EnterGuard across await.
++async fn on_core<F: std::future::Future>(core: &Option<tokio::runtime::Handle>, future: F) -> F::Output {
++    let mut future = std::pin::pin!(future);
++    std::future::poll_fn(|cx| {
++        let _entered = core.as_ref().map(|handle| handle.enter());
++        future.as_mut().poll(cx)
++    }).await
+ }
+ 
+@@ -537,5 +572,13 @@
+         start: vp_common::now_millis(),
+     };
++    // Cancellation can drop this future at any await, including the first send.
++    struct UdpRegistration<'a>(&'a vp_core::ConnTable, u64);
++    impl Drop for UdpRegistration<'_> {
++        fn drop(&mut self) {
++            self.0.remove(self.1);
++        }
++    }
+     let rc = ctx.conns.register(meta);
++    let _registration = UdpRegistration(&ctx.conns, rc.id);
+     let dst_addr: SocketAddr = match &sess.dst.host {
+         vp_common::Host::Ip(ip) => SocketAddr::new(*ip, sess.dst.port),
+@@ -549,5 +592,4 @@
+         };
+         if conn.send(&pkt).await.is_err() {
+-            ctx.conns.remove(rc.id);
+             return Ok(());
+         }
+@@ -597,5 +639,4 @@
+         }
+     }
+-    ctx.conns.remove(rc.id);
+     Ok(())
+ }
+@@ -720,4 +761,20 @@
+     use vp_dns::wire;
+ 
++    #[test]
++    fn shared_outbound_driver_survives_tun_executor() {
++        // No VPN permissions or network needed. If the lazy driver is started
++        // on the flow executor, dropping that executor closes the channel.
++        let core = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
++        let tun = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
++        let shared = Some(core.handle().clone());
++        let (release, ready) = tokio::sync::oneshot::channel::<()>();
++        let driver = tun.block_on(on_core(&shared, async move {
++            tokio::spawn(async move { ready.await.unwrap(); })
++        }));
++        drop(tun);
++        release.send(()).unwrap();
++        core.block_on(driver).unwrap();
++    }
++
+     // build_dns_reply 的纯逻辑验证（不涉真实 TUN 设备）：
+     // fake-ip 分配 / AAAA 空 / PTR 反查 / 上游转发
+--- a/crates/vp-tun/Cargo.toml
++++ b/crates/vp-tun/Cargo.toml
+@@ -21,5 +21,5 @@
+ etherparse.workspace = true
+ 
+-[target.'cfg(target_os = "linux")'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+ libc.workspace = true
+ 
+--- /dev/null
++++ b/crates/vp-tun/src/android.rs
+@@ -0,0 +1,57 @@
++//! VpnService supplies an already configured raw-IP packet device.
++use std::fs::File;
++use std::io::{self, Read, Write};
++use std::os::fd::{AsRawFd, OwnedFd};
++use std::pin::Pin;
++use std::task::{Context, Poll, ready};
++use tokio::io::unix::AsyncFd;
++use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++
++struct AndroidDevice(AsyncFd<File>);
++
++/// Preserve ownership through reactor registration and IP stack teardown.
++pub fn android_device(fd: OwnedFd) -> vp_common::Result<Box<dyn vp_core::ProxyStream>> {
++    let raw = fd.as_raw_fd();
++    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
++    if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
++        return Err(io::Error::last_os_error().into());
++    }
++    Ok(Box::new(AndroidDevice(AsyncFd::new(File::from(fd))?)))
++}
++
++impl vp_core::ProxyStream for AndroidDevice {}
++
++impl AsyncRead for AndroidDevice {
++    fn poll_read(
++        self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        loop {
++            let mut guard = ready!(self.0.poll_read_ready(cx))?;
++            if let Ok(result) = guard.try_io(|fd| fd.get_ref().read(buf.initialize_unfilled())) {
++                buf.advance(result?);
++                return Poll::Ready(Ok(()));
++            }
++        }
++    }
++}
++
++impl AsyncWrite for AndroidDevice {
++    fn poll_write(
++        self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        loop {
++            let mut guard = ready!(self.0.poll_write_ready(cx))?;
++            if let Ok(result) = guard.try_io(|fd| fd.get_ref().write(buf)) {
++                return Poll::Ready(result);
++            }
++        }
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Poll::Ready(Ok(()))
++    }
++
++    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Poll::Ready(Ok(()))
++    }
++}
+--- a/crates/vp-ffi/src/lib.rs
++++ b/crates/vp-ffi/src/lib.rs
+@@ -15,4 +15,11 @@
+ 
+ pub mod android_jni;
++#[cfg(target_os = "android")]
++mod android_tun;
++
++#[cfg(target_os = "android")]
++type StartFd = Option<std::os::fd::OwnedFd>;
++#[cfg(not(target_os = "android"))]
++type StartFd = c_int;
+ 
+ // 状态码常量定义
+@@ -27,4 +34,6 @@
+     app: Arc<App>,
+     runtime: tokio::runtime::Runtime,
++    #[cfg(target_os = "android")]
++    android_tun: Option<android_tun::Attachment>,
+ }
+ 
+@@ -108,4 +117,6 @@
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn vp_start(config_str: *const c_char, tun_fd: c_int) -> c_int {
++    #[cfg(target_os = "android")]
++    let tun_fd = unsafe { android_tun::take_fd(tun_fd) };
+     clear_last_error();
+     if config_str.is_null() {
+@@ -122,4 +133,8 @@
+     };
+ 
++    start_core(cfg_slice, tun_fd)
++}
++
++fn start_core(cfg_slice: &str, tun_fd: StartFd) -> c_int {
+     let mut guard = match GLOBAL_CORE.lock() {
+         Ok(g) => g,
+@@ -151,21 +166,30 @@
+ 
+     let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+-    let injected_fd = if tun_fd >= 0 { Some(tun_fd) } else { None };
+-
+-    let app = match runtime.block_on(App::start_with_tun_fd(
+-        cfg_slice,
+-        fmt,
+-        &current_dir,
+-        true,
+-        injected_fd,
+-    )) {
+-        Ok(a) => a,
+-        Err(e) => {
+-            set_last_error(format!("内核装配与启动失败: {e}"));
+-            return VP_ERR_CONFIG;
+-        }
+-    };
+-
+-    *guard = Some(CoreInstance { app, runtime });
++    #[cfg(target_os = "android")]
++    let instance = match android_tun::start_instance(runtime, cfg_slice, fmt, &current_dir, tun_fd) {
++        Ok(instance) => instance,
++        Err(code) => return code,
++    };
++    #[cfg(not(target_os = "android"))]
++    let instance = {
++        let injected_fd = if tun_fd >= 0 { Some(tun_fd) } else { None };
++
++        let app = match runtime.block_on(App::start_with_tun_fd(
++            cfg_slice,
++            fmt,
++            &current_dir,
++            true,
++            injected_fd,
++        )) {
++            Ok(a) => a,
++            Err(e) => {
++                set_last_error(format!("内核装配与启动失败: {e}"));
++                return VP_ERR_CONFIG;
++            }
++        };
++        CoreInstance { app, runtime }
++    };
++
++    *guard = Some(instance);
+     VP_OK
+ }
+@@ -190,4 +214,6 @@
+     };
+ 
++    #[cfg(target_os = "android")]
++    drop(instance.android_tun);
+     // 终止活动连接记录并关闭运行时
+     instance
+--- a/crates/vp-ffi/src/android_jni.rs
++++ b/crates/vp-ffi/src/android_jni.rs
+@@ -24,4 +24,5 @@
+ }
+
++#[cfg(not(target_os = "android"))]
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn Java_com_vpcore_VPCore_validateConfig(
+@@ -52,4 +53,5 @@
+ }
+ 
++#[cfg(not(target_os = "android"))]
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn Java_com_vpcore_VPCore_start(
+--- /dev/null
++++ b/crates/vp-ffi/src/android_tun.rs
+@@ -0,0 +1,161 @@
++//! Android lifecycle entrypoints run on the calling JNI thread. GLOBAL_CORE
++//! serializes cold start, reload, attach, detach and stop through completion.
++use super::*;
++use jni::sys::{JNIEnv, jclass, jint, jstring};
++use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
++use std::path::Path;
++use tokio::runtime::Runtime;
++
++// The executor owns all TUN tasks, including ipstack, DNS query/writer tasks
++// and per-flow relays spawned below the accept loop. Drop it synchronously on
++// the FFI thread so no detached child can retain the device after detach.
++pub(super) struct Attachment {
++    _inbound: vp_app::TunRuntime,
++    _executor: Runtime,
++}
++
++fn error(code: jint, message: impl Into<String>) -> jint {
++    set_last_error(message);
++    code
++}
++
++fn config(text: &str, fmt: Format, enabled: bool) -> Result<vp_config::Config, jint> {
++    let mut cfg = vp_config::parse(text, fmt).map_err(|e| error(VP_ERR_CONFIG, e.to_string()))?;
++    let tun = cfg.tun.get_or_insert_with(Default::default);
++    tun.enable = enabled;
++    tun.fd = None;
++    tun.auto_route = false;
++    Ok(cfg)
++}
++
++impl CoreInstance {
++    fn attach(&mut self, cfg: &vp_config::Config, fd: OwnedFd) -> Result<(), jint> {
++        if self.android_tun.is_some() {
++            return Err(error(VP_ERR_ALREADY_RUNNING, "TUN 已挂载"));
++        }
++        let executor = tokio::runtime::Builder::new_multi_thread()
++            .worker_threads(2)
++            .thread_name("vpcore-tun")
++            .enable_all()
++            .build()
++            .map_err(|e| error(VP_ERR_RUNTIME, e.to_string()))?;
++        let inbound = executor.block_on(self.app.start_android_tun(cfg, fd, self.runtime.handle().clone()))
++            .map_err(|e| error(VP_ERR_RUNTIME, e.to_string()))?;
++        self.android_tun = Some(Attachment { _inbound: inbound, _executor: executor });
++        *self.app.tun_status.write().unwrap() = vp_app::TunStatus {
++            enabled: true,
++            running: true,
++            device: Some("VpnService".into()),
++            dns_hijack: true,
++            ..Default::default()
++        };
++        Ok(())
++    }
++}
++
++pub(super) fn start_instance(
++    runtime: Runtime, text: &str, fmt: Format, dir: &Path, fd: Option<OwnedFd>,
++) -> Result<CoreInstance, jint> {
++    let cfg = config(text, fmt, fd.is_some())?;
++    let initial_tun = fd.map(|fd| (cfg.clone(), fd));
++    let app = runtime.block_on(App::start_android_core(text, fmt, dir, cfg))
++        .map_err(|e| error(VP_ERR_CONFIG, e.to_string()))?;
++    let mut instance = CoreInstance { app, runtime, android_tun: None };
++    if let Some((tun_config, fd)) = initial_tun {
++        instance.attach(&tun_config, fd)?;
++    }
++    Ok(instance)
++}
++
++// The historical JNI start and the Android C ABI transfer ownership on entry.
++pub(super) unsafe fn take_fd(fd: jint) -> Option<OwnedFd> {
++    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
++}
++
++// Kotlin keeps its ParcelFileDescriptor live throughout this JNI call.
++unsafe fn duplicate(fd: jint) -> Result<OwnedFd, jint> {
++    if fd < 0 {
++        return Err(error(VP_ERR_INVALID_PARAM, "TUN fd 无效"));
++    }
++    unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()
++        .map_err(|e| error(VP_ERR_RUNTIME, format!("复制 TUN fd 失败: {e}")))
++}
++
++unsafe fn text(env: *mut JNIEnv, value: jstring) -> Result<String, jint> {
++    if value.is_null() {
++        return Err(error(VP_ERR_INVALID_PARAM, "配置为空"));
++    }
++    let len = unsafe { ((**env).v1_1.GetStringLength)(env, value) };
++    let chars = unsafe { ((**env).v1_1.GetStringChars)(env, value, std::ptr::null_mut()) };
++    if chars.is_null() {
++        return Err(error(VP_ERR_RUNTIME, "读取配置失败"));
++    }
++    let result = String::from_utf16(unsafe { std::slice::from_raw_parts(chars, len as usize) });
++    unsafe { ((**env).v1_1.ReleaseStringChars)(env, value, chars) };
++    result.map_err(|e| error(VP_ERR_INVALID_PARAM, e.to_string()))
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "system" fn Java_com_vpcore_VPCore_validateConfig(
++    env: *mut JNIEnv, _: jclass, value: jstring,
++) -> jstring {
++    let message = match unsafe { text(env, value) } {
++        Err(_) => "无法读取配置文本".to_owned(),
++        Ok(s) => {
++            let fmt = if s.trim_start().starts_with('{') { Format::Json } else { Format::Yaml };
++            match vp_config::parse_and_validate(&s, fmt) {
++                Ok(_) => return std::ptr::null_mut(),
++                Err(errors) => errors.join("\n"),
++            }
++        }
++    };
++    let units: Vec<u16> = message.encode_utf16().collect();
++    unsafe { ((**env).v1_1.NewString)(env, units.as_ptr(), units.len() as jint) }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "system" fn Java_com_vpcore_VPCore_start(
++    env: *mut JNIEnv, _: jclass, value: jstring, fd: jint,
++) -> jint {
++    let owned = unsafe { take_fd(fd) };
++    clear_last_error();
++    unsafe { text(env, value) }.map_or_else(|e| e, |s| start_core(&s, owned))
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "system" fn Java_com_vpcore_VPCore_startBorrowed(
++    env: *mut JNIEnv, _: jclass, value: jstring, fd: jint,
++) -> jint {
++    clear_last_error();
++    let s = match unsafe { text(env, value) } { Ok(s) => s, Err(e) => return e };
++    let owned = if fd == -1 { None } else {
++        match unsafe { duplicate(fd) } { Ok(fd) => Some(fd), Err(e) => return e }
++    };
++    start_core(&s, owned)
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "system" fn Java_com_vpcore_VPCore_nativeAttachTun(
++    env: *mut JNIEnv, _: jclass, value: jstring, fd: jint,
++) -> jint {
++    clear_last_error();
++    let mut guard = GLOBAL_CORE.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(instance) = guard.as_mut() else {
++        return error(VP_ERR_NOT_RUNNING, "内核未运行");
++    };
++    let result = unsafe { text(env, value) }.and_then(|s| config(&s, Format::Json, true))
++        .and_then(|cfg| instance.attach(&cfg, unsafe { duplicate(fd) }?));
++    result.map_or_else(|e| e, |()| VP_OK)
++}
++
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_com_vpcore_VPCore_nativeDetachTun(_: *mut JNIEnv, _: jclass) -> jint {
++    clear_last_error();
++    let mut guard = GLOBAL_CORE.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(instance) = guard.as_mut() else {
++        return error(VP_ERR_NOT_RUNNING, "内核未运行");
++    };
++    drop(instance.android_tun.take());
++    *instance.app.tun_status.write().unwrap() = vp_app::TunStatus::default();
++    VP_OK
++}
+--- a/crates/vp-bin/src/main.rs
++++ b/crates/vp-bin/src/main.rs
+@@ -1058,8 +1058,7 @@
+             let installed_routes = app
+                 .tun_runtime
+-                .read()
+-                .unwrap_or_else(|e| e.into_inner())
+                 .as_ref()
+-                .is_some_and(|rt| rt.route_guard.is_some());
++                .is_some_and(|slot| slot.read().unwrap_or_else(|e| e.into_inner())
++                    .as_ref().is_some_and(|rt| rt.route_guard.is_some()));
+             if installed_routes {
+                 let _ = vp_tun::auto_route::clean_all_routes();
+--- a/crates/vp-ffi/include/vpcore.h
++++ b/crates/vp-ffi/include/vpcore.h
+@@ -47,4 +47,5 @@
+  * @param tun_fd External TUN file descriptor (e.g. Android VpnService.Builder fd,
+  *               or iOS PacketTunnelProvider fd). Pass -1 if not injecting an external TUN device.
++ *               On Android a nonnegative fd is consumed on entry, including on failure.
+  * @return 0 (VP_OK) on success, or a negative error code:
+  *         VP_ERR_ALREADY_RUNNING (-1) if already running,
