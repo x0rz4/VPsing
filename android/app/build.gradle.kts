@@ -20,12 +20,15 @@ android {
     namespace = "com.vpsing.vpsing"
     compileSdk = 36
     // Match the NDK used by the Rust build (r28c) so C++/JNI packaging is
-    // deterministic. CI exposes it via ANDROID_NDK_HOME; local builds fall
-    // back to the SDK-managed NDK version. Both values must agree when
-    // ndkPath is set.
+    // deterministic. Only honour ANDROID_NDK_HOME when it really points at
+    // that version: GitHub runners preset the variable to an older NDK, and
+    // Gradle rejects a path whose version differs from ndkVersion.
     ndkVersion = "28.2.13676358"
-    System.getenv("ANDROID_NDK_HOME")?.takeIf { it.isNotBlank() }?.let {
-        ndkPath = it
+    System.getenv("ANDROID_NDK_HOME")?.takeIf { it.isNotBlank() }?.let { path ->
+        val props = file("$path/source.properties")
+        if (props.isFile && props.readText().contains("Pkg.Revision = $ndkVersion")) {
+            ndkPath = path
+        }
     }
 
     compileOptions {

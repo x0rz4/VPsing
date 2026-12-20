@@ -26,6 +26,7 @@ jobs:
       - uses: nttld/setup-ndk@v1
         with:
           ndk-version: r28c
+          link-to-sdk: true
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --version 3.5.4 --locked
@@ -64,6 +65,7 @@ jobs:
       - uses: nttld/setup-ndk@v1
         with:
           ndk-version: r28c
+          link-to-sdk: true
 
       - uses: subosito/flutter-action@v2
         with:
@@ -83,12 +85,12 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 -d > android/app/flsing-release.jks
+          echo "$KEYSTORE_BASE64" | base64 -d > android/app/vpsing-release.jks
           cat > android/key.properties <<EOF
           storePassword=$KEYSTORE_PASSWORD
           keyPassword=$KEY_PASSWORD
           keyAlias=$KEY_ALIAS
-          storeFile=flsing-release.jks
+          storeFile=vpsing-release.jks
           EOF
 
       - run: flutter pub get
@@ -119,9 +121,9 @@ jobs:
           out=build/app/outputs/flutter-apk
           mkdir -p dist
           for abi in arm64-v8a armeabi-v7a x86_64; do
-            cp "$out/app-$abi-release.apk" "dist/FLsing-$version-$abi.apk"
+            cp "$out/app-$abi-release.apk" "dist/VPsing-$version-$abi.apk"
           done
-          cp "$out/app-release.apk" "dist/FLsing-$version-universal.apk"
+          cp "$out/app-release.apk" "dist/VPsing-$version-universal.apk"
           ls -la dist
 
       - name: Create GitHub Release
